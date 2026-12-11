@@ -174,8 +174,8 @@ input[type="range"].vp-speed-slider {
 }
 
 input[type="range"].vp-speed-slider::-webkit-slider-thumb {
-  width: 18px;
-  height: 18px;
+  width: 15px;
+  height: 15px;
   border-radius: 50%;
   background: #ffffff;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.65);
@@ -187,13 +187,20 @@ input[type="range"].vp-speed-slider::-webkit-slider-thumb:hover {
 }
 
 input[type="range"].vp-speed-slider::-moz-range-thumb {
-  width: 18px;
-  height: 18px;
+  width: 15px;
+  height: 15px;
   border: none;
   border-radius: 50%;
   background: #ffffff;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.65);
   cursor: pointer;
+}
+
+input[type="range"]:focus,
+input[type="range"].vp-speed-slider:focus {
+  border: none;
+  box-shadow: none;
+  outline: none;
 }
 
 /* Markdown parsing output layout styling */

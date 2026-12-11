@@ -4295,16 +4295,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                     onClick={(e) => e.stopPropagation()}
                     style={{
                       position: 'absolute',
-                      bottom: '40px',
+                      bottom: '64px',
                       right: 0,
-                      backgroundColor: 'rgba(18, 19, 26, 0.94)',
+                      backgroundColor: 'rgba(10, 12, 18, 0.44)',
                       border: '1px solid rgba(255, 255, 255, 0.14)',
                       borderRadius: '14px',
-                      width: '320px',
+                      width: '280px',
                       zIndex: 35,
-                      boxShadow: '0 14px 40px rgba(0, 0, 0, 0.72)',
-                      backdropFilter: 'blur(20px)',
-                      WebkitBackdropFilter: 'blur(20px)',
+                      boxShadow: '0 8px 28px rgba(0, 0, 0, 0.35)',
+                      backdropFilter: 'blur(12px)',
+                      WebkitBackdropFilter: 'blur(12px)',
                       overflow: 'hidden',
                       animation: 'fadeIn 0.15s ease-out'
                     }}
@@ -4313,8 +4313,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                     <div style={{
                       display: 'flex',
                       alignItems: 'center',
-                      gap: '8px',
-                      padding: '11px 14px',
+                      gap: '6px',
+                      padding: '8px 12px',
                       borderBottom: '1px solid rgba(255, 255, 255, 0.14)'
                     }}>
                       <button
@@ -4332,28 +4332,35 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                           borderRadius: '6px'
                         }}
                       >
-                        <ChevronLeft size={18} />
+                        <ChevronLeft size={16} />
                       </button>
-                      <span style={{ fontSize: '0.9rem', fontWeight: 600, color: '#ffffff', letterSpacing: '-0.01em' }}>
+                      <span style={{
+                        fontSize: '0.82rem',
+                        fontWeight: 600,
+                        color: '#ffffff',
+                        letterSpacing: '-0.01em',
+                        textShadow: '0 1px 4px rgba(0, 0, 0, 0.75)'
+                      }}>
                         Playback speed
                       </span>
                     </div>
 
                     {/* Body */}
                     <div style={{
-                      padding: '14px 16px 14px 16px',
+                      padding: '10px 14px 11px 14px',
                       display: 'flex',
                       flexDirection: 'column',
-                      gap: '14px'
+                      gap: '10px'
                     }}>
                       {/* Centered Live Speed Value */}
                       <div style={{
                         textAlign: 'center',
-                        fontSize: '1.28rem',
+                        fontSize: '1.14rem',
                         fontWeight: 700,
                         color: '#ffffff',
                         fontVariantNumeric: 'tabular-nums',
-                        letterSpacing: '-0.01em'
+                        letterSpacing: '-0.01em',
+                        textShadow: '0 1px 6px rgba(0, 0, 0, 0.8)'
                       }}>
                         {playbackRate.toFixed(2)}x
                       </div>
@@ -4362,18 +4369,18 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                       <div style={{
                         display: 'flex',
                         alignItems: 'center',
-                        gap: '12px'
+                        gap: '10px'
                       }}>
                         <button
                           onClick={() => changeSpeed(playbackRate - 0.05)}
                           disabled={playbackRate <= 0.25}
                           title="Decrease speed by 0.05x"
                           style={{
-                            width: '36px',
-                            height: '36px',
+                            width: '32px',
+                            height: '32px',
                             borderRadius: '50%',
-                            background: 'rgba(255, 255, 255, 0.12)',
-                            border: '1px solid rgba(255, 255, 255, 0.08)',
+                            background: 'rgba(255, 255, 255, 0.14)',
+                            border: '1px solid rgba(255, 255, 255, 0.12)',
                             color: '#ffffff',
                             cursor: playbackRate <= 0.25 ? 'not-allowed' : 'pointer',
                             opacity: playbackRate <= 0.25 ? 0.4 : 1,
@@ -4384,13 +4391,13 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                             transition: 'background 0.15s ease'
                           }}
                           onMouseEnter={(e) => {
-                            if (playbackRate > 0.25) e.currentTarget.style.background = 'rgba(255, 255, 255, 0.22)';
+                            if (playbackRate > 0.25) e.currentTarget.style.background = 'rgba(255, 255, 255, 0.24)';
                           }}
                           onMouseLeave={(e) => {
-                            e.currentTarget.style.background = 'rgba(255, 255, 255, 0.12)';
+                            e.currentTarget.style.background = 'rgba(255, 255, 255, 0.14)';
                           }}
                         >
-                          <Minus size={16} strokeWidth={2.5} />
+                          <Minus size={14} strokeWidth={2.5} />
                         </button>
 
                         <input
@@ -4404,7 +4411,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                           onChange={(e) => changeSpeed(parseFloat(e.target.value))}
                           style={{
                             flex: 1,
-                            background: `linear-gradient(to right, #ffffff ${((playbackRate - 0.25) / (4 - 0.25)) * 100}%, rgba(255, 255, 255, 0.28) ${((playbackRate - 0.25) / (4 - 0.25)) * 100}%)`
+                            border: 'none',
+                            boxShadow: 'none',
+                            background: `linear-gradient(to right, #ffffff ${((playbackRate - 0.25) / (4 - 0.25)) * 100}%, rgba(255, 255, 255, 0.32) ${((playbackRate - 0.25) / (4 - 0.25)) * 100}%)`
                           }}
                         />
 
@@ -4413,11 +4422,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                           disabled={playbackRate >= 4}
                           title="Increase speed by 0.05x"
                           style={{
-                            width: '36px',
-                            height: '36px',
+                            width: '32px',
+                            height: '32px',
                             borderRadius: '50%',
-                            background: 'rgba(255, 255, 255, 0.12)',
-                            border: '1px solid rgba(255, 255, 255, 0.08)',
+                            background: 'rgba(255, 255, 255, 0.14)',
+                            border: '1px solid rgba(255, 255, 255, 0.12)',
                             color: '#ffffff',
                             cursor: playbackRate >= 4 ? 'not-allowed' : 'pointer',
                             opacity: playbackRate >= 4 ? 0.4 : 1,
@@ -4428,13 +4437,13 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                             transition: 'background 0.15s ease'
                           }}
                           onMouseEnter={(e) => {
-                            if (playbackRate < 4) e.currentTarget.style.background = 'rgba(255, 255, 255, 0.22)';
+                            if (playbackRate < 4) e.currentTarget.style.background = 'rgba(255, 255, 255, 0.24)';
                           }}
                           onMouseLeave={(e) => {
-                            e.currentTarget.style.background = 'rgba(255, 255, 255, 0.12)';
+                            e.currentTarget.style.background = 'rgba(255, 255, 255, 0.14)';
                           }}
                         >
-                          <Plus size={16} strokeWidth={2.5} />
+                          <Plus size={14} strokeWidth={2.5} />
                         </button>
                       </div>
 
@@ -4455,35 +4464,41 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                                 display: 'flex',
                                 flexDirection: 'column',
                                 alignItems: 'center',
-                                gap: '4px'
+                                gap: '3px'
                               }}
                             >
                               <button
                                 onClick={() => changeSpeed(rate)}
                                 style={{
                                   width: '100%',
-                                  padding: '8px 0',
+                                  padding: '6px 0',
                                   borderRadius: '999px',
-                                  background: isSelected ? 'rgba(255, 255, 255, 0.26)' : 'rgba(255, 255, 255, 0.1)',
-                                  border: isSelected ? '1px solid rgba(255, 255, 255, 0.55)' : '1px solid rgba(255, 255, 255, 0.08)',
+                                  background: isSelected ? 'rgba(255, 255, 255, 0.28)' : 'rgba(255, 255, 255, 0.12)',
+                                  border: isSelected ? '1px solid rgba(255, 255, 255, 0.6)' : '1px solid rgba(255, 255, 255, 0.12)',
                                   color: '#ffffff',
-                                  fontSize: '0.8rem',
+                                  fontSize: '0.75rem',
                                   fontWeight: isSelected ? 700 : 600,
                                   cursor: 'pointer',
                                   transition: 'all 0.15s ease',
-                                  fontVariantNumeric: 'tabular-nums'
+                                  fontVariantNumeric: 'tabular-nums',
+                                  textShadow: '0 1px 3px rgba(0, 0, 0, 0.75)'
                                 }}
                                 onMouseEnter={(e) => {
-                                  if (!isSelected) e.currentTarget.style.background = 'rgba(255, 255, 255, 0.18)';
+                                  if (!isSelected) e.currentTarget.style.background = 'rgba(255, 255, 255, 0.2)';
                                 }}
                                 onMouseLeave={(e) => {
-                                  if (!isSelected) e.currentTarget.style.background = 'rgba(255, 255, 255, 0.1)';
+                                  if (!isSelected) e.currentTarget.style.background = 'rgba(255, 255, 255, 0.12)';
                                 }}
                               >
                                 {rate === 1 || rate === 2 || rate === 3 ? rate.toFixed(1) : rate}
                               </button>
                               {rate === 1 && (
-                                <span style={{ fontSize: '0.68rem', color: 'rgba(255, 255, 255, 0.7)', fontWeight: 500 }}>
+                                <span style={{
+                                  fontSize: '0.66rem',
+                                  color: 'rgba(255, 255, 255, 0.85)',
+                                  fontWeight: 500,
+                                  textShadow: '0 1px 3px rgba(0, 0, 0, 0.8)'
+                                }}>
                                   Normal
                                 </span>
                               )}
