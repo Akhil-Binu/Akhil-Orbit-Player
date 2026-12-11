@@ -192,6 +192,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const dashPlayerRef = useRef<dashjs.MediaPlayerClass | null>(null);
   const streamingAudioBridgeRef = useRef<StreamingAudioBridge | null>(null);
   const lastAudioBridgeParamsRef = useRef<{ file: File; streamIndex: number; codecHint?: string; trackKey: string } | null>(null);
+  const audioBridgeAutoRetryRef = useRef<number>(0);
+  const runUniversalAudioBridgeRef = useRef<
+    ((targetFile: File, streamIndex: number, codecHint: string | undefined, sessionId: number, trackKey?: string) => Promise<void>) | null
+  >(null);
   const activeLessonSessionRef = useRef<number>(0);
   const hasAttemptedFallbackRef = useRef<boolean>(false);
 
@@ -368,6 +372,21 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         totalDurationSec: Number.isFinite(currentVideoDuration) && currentVideoDuration > 0 ? currentVideoDuration : 0,
         onStatus: (status) => {
           if (sessionId !== activeLessonSessionRef.current) return;
+          if (status.state === 'ready') {
+            audioBridgeAutoRetryRef.current = 0;
+            setStreamingAudioStatus(status);
+            return;
+          }
+          if (status.state === 'error' && audioBridgeAutoRetryRef.current < 2) {
+            audioBridgeAutoRetryRef.current += 1;
+            const retryAttempt = audioBridgeAutoRetryRef.current;
+            console.warn(`[VideoPlayer] Silent audio bridge auto-retry #${retryAttempt}...`);
+            setTimeout(() => {
+              if (sessionId !== activeLessonSessionRef.current) return;
+              runUniversalAudioBridgeRef.current?.(targetFile, streamIndex, codecHint, sessionId, trackKey);
+            }, 1500);
+            return;
+          }
           setStreamingAudioStatus(status);
         },
         onChunkReady: (chunkStart, chunkEnd) => {
@@ -441,6 +460,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       setAudioBridgeProgress(null);
     }
   }, [destroyStreamingAudioBridge, snapAudioTimeToBuffered]);
+
+  runUniversalAudioBridgeRef.current = runUniversalAudioBridge;
 
   // Full container & codec inspection + automatic VLC-grade engine routing on fileObj change
   useEffect(() => {
@@ -872,6 +893,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     setIsCompleted(false);
     setCountdown(8);
     setIsCountdownActive(false);
+    audioBridgeAutoRetryRef.current = 0;
     if (audioRef.current) {
       audioRef.current.pause();
       audioRef.current.removeAttribute('src');
@@ -2439,6 +2461,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             <>
               <button
                 onClick={() => {
+                  audioBridgeAutoRetryRef.current = 0;
                   const params = lastAudioBridgeParamsRef.current;
                   runUniversalAudioBridge(
                     params?.file || fileObj,

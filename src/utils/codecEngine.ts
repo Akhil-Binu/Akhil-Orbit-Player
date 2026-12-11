@@ -719,6 +719,7 @@ export class StreamingAudioBridge {
   private loopRunning = false;
   private wakeResolver: (() => void) | null = null;
   private recentLogs: string[] = [];
+  private lastFailureReason = '';
   private consecutiveFailures = 0;
   private chunksDecodedByCurrentWorker = 0;
 
@@ -1078,11 +1079,12 @@ export class StreamingAudioBridge {
           } else {
             this.consecutiveFailures++;
             if (this.consecutiveFailures >= 4) {
-              const lastErrLine = this.recentLogs.slice(-2).join(' | ');
-              console.error('[StreamingAudioBridge] Repeated decode failures:', lastErrLine);
+              const rawReason = this.lastFailureReason || this.recentLogs.slice(-2).join(' | ') || 'Worker recovery failed';
+              const reason = rawReason.length > 120 ? `${rawReason.slice(0, 117)}...` : rawReason;
+              console.error('[StreamingAudioBridge] Repeated decode failures:', reason, this.recentLogs);
               this.onStatus?.({
                 state: 'error',
-                message: `Audio decode error (${this.codecLabel}): ${lastErrLine || 'Worker recovery failed — click Retry Audio'}`,
+                message: `Audio decode error (${this.codecLabel}): ${reason}`,
                 bufferedAheadSec: 0,
                 currentChunkIndex: nextChunkIdx,
               });
@@ -1176,8 +1178,14 @@ export class StreamingAudioBridge {
   }
 
   private async decodeAndAppendChunk(chunkIdx: number): Promise<boolean> {
-    if (!this.ffmpeg || !this.inputPath || !this.sourceBuffer || !this.mediaSource) return false;
-    if (this.mediaSource.readyState !== 'open') return false;
+    if (!this.ffmpeg || !this.inputPath || !this.sourceBuffer) {
+      this.lastFailureReason = 'Audio bridge not initialized';
+      return false;
+    }
+    if (!this.mediaSource || this.mediaSource.readyState !== 'open') {
+      this.lastFailureReason = 'MediaSource closed';
+      return false;
+    }
 
     const chunkStart = chunkIdx * STREAM_CHUNK_SEC;
     if (this.totalDurationSec > 0 && chunkStart >= this.totalDurationSec) return false;
@@ -1190,6 +1198,7 @@ export class StreamingAudioBridge {
 
     try {
       const exitCode = await this.execChunkWithTimeout([
+        '-hide_banner', '-nostats', '-loglevel', 'error',
         '-ss', chunkStart.toFixed(3),
         '-i', this.inputPath,
         '-t', chunkDur.toFixed(3),
@@ -1207,6 +1216,7 @@ export class StreamingAudioBridge {
 
       if (this.destroyed) return false;
       if (exitCode !== 0) {
+        this.lastFailureReason = `ffmpeg exit ${exitCode}`;
         console.warn(`[StreamingAudioBridge] Chunk ${chunkIdx} exited with code ${exitCode}`);
         return false;
       }
@@ -1218,18 +1228,24 @@ export class StreamingAudioBridge {
         // ignore
       }
 
-      if (this.destroyed || !this.sourceBuffer || !this.mediaSource || this.mediaSource.readyState !== 'open') {
+      if (this.destroyed) return false;
+      if (!this.sourceBuffer || !this.mediaSource || this.mediaSource.readyState !== 'open') {
+        this.lastFailureReason = 'MediaSource closed';
         return false;
       }
 
       if (typeof rawData === 'string' || rawData.byteLength < 64) {
+        this.lastFailureReason = 'empty audio chunk';
         return false;
       }
 
       const sb = this.sourceBuffer;
       await this.evictStaleBuffers(sb, false);
       await this.waitForSourceBufferIdle(sb);
-      if (this.destroyed || this.mediaSource.readyState !== 'open') return false;
+      if (this.destroyed || this.mediaSource.readyState !== 'open') {
+        this.lastFailureReason = 'MediaSource closed';
+        return false;
+      }
 
       // Ensure MediaSource duration is always up-to-date before appending so seeking never clamps
       if (
@@ -1264,11 +1280,13 @@ export class StreamingAudioBridge {
             return true;
           }
         }
+        this.lastFailureReason = `SourceBuffer ${appendErr?.name || 'append'} error`;
         console.warn('[StreamingAudioBridge] SourceBuffer append error:', appendErr);
         return false;
       }
-    } catch (err) {
+    } catch (err: any) {
       if (!this.destroyed) {
+        this.lastFailureReason = String(err?.message || err || 'decode exception');
         console.warn(`[StreamingAudioBridge] Failed decoding chunk ${chunkIdx}:`, err);
       }
       return false;
