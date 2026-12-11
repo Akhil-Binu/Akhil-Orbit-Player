@@ -406,8 +406,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         videoRef.current.muted = true;
       }
 
-      setResumeNotice(`Live Audio Bridge: ${codecHint || 'Surround'} → AAC`);
-      setTimeout(() => setResumeNotice(''), 3500);
       return;
     }
 
@@ -2399,23 +2397,24 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         </div>
       )}
 
-      {/* Non-blocking Floating Pill for Universal Audio Bridge (One-Shot or Real-Time Streaming E-AC-3 / DDP 5.1 / AC-3 / DTS / TrueHD) */}
-      {(audioBridgeProgress || (streamingAudioStatus && streamingAudioStatus.state !== 'ready')) && !codecJobProgress && (
+      {/* Non-blocking Floating Pill for Universal Audio Bridge (Only shown on errors or explicit one-shot conversions; live streaming runs silently) */}
+      {(audioBridgeProgress || streamingAudioStatus?.state === 'error') && !codecJobProgress && (
         <div style={{
           position: 'absolute',
           top: '16px',
           left: '50%',
           transform: 'translateX(-50%)',
-          background: streamingAudioStatus?.state === 'error' ? 'rgba(40, 14, 18, 0.94)' : 'rgba(15, 17, 26, 0.92)',
+          background: streamingAudioStatus?.state === 'error' ? 'rgba(32, 12, 16, 0.72)' : 'rgba(12, 14, 22, 0.58)',
           backdropFilter: 'blur(12px)',
-          border: streamingAudioStatus?.state === 'error' ? '1px solid rgba(239, 68, 68, 0.55)' : '1px solid rgba(99, 102, 241, 0.45)',
+          WebkitBackdropFilter: 'blur(12px)',
+          border: streamingAudioStatus?.state === 'error' ? '1px solid rgba(239, 68, 68, 0.45)' : '1px solid rgba(255, 255, 255, 0.14)',
           borderRadius: '999px',
-          padding: '8px 16px',
+          padding: '7px 14px',
           display: 'flex',
           alignItems: 'center',
           gap: '10px',
           zIndex: 22,
-          boxShadow: '0 8px 24px rgba(0, 0, 0, 0.6)',
+          boxShadow: '0 8px 24px rgba(0, 0, 0, 0.4)',
           maxWidth: '92%'
         }}>
           {streamingAudioStatus?.state === 'error' ? (
@@ -2485,9 +2484,13 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           )}
           <button
             onClick={() => {
-              cancelActiveCodecJob();
-              destroyStreamingAudioBridge();
-              setAudioBridgeProgress(null);
+              if (audioBridgeProgress) {
+                cancelActiveCodecJob();
+                setAudioBridgeProgress(null);
+              }
+              if (streamingAudioStatus?.state === 'error') {
+                setStreamingAudioStatus(null);
+              }
             }}
             title="Dismiss"
             style={{
@@ -3003,17 +3006,20 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       {resumeNotice && (
         <div style={{
           position: 'absolute',
-          top: '20px',
+          top: '16px',
           left: '50%',
           transform: 'translateX(-50%)',
-          backgroundColor: 'rgba(99, 102, 241, 0.95)',
-          color: 'white',
-          padding: '8px 16px',
-          borderRadius: '20px',
-          fontSize: '0.85rem',
+          backgroundColor: 'rgba(12, 14, 22, 0.56)',
+          border: '1px solid rgba(255, 255, 255, 0.14)',
+          color: '#ffffff',
+          padding: '7px 14px',
+          borderRadius: '999px',
+          fontSize: '0.8rem',
           fontWeight: 500,
-          backdropFilter: 'blur(4px)',
-          boxShadow: 'var(--shadow-neon)',
+          backdropFilter: 'blur(10px)',
+          WebkitBackdropFilter: 'blur(10px)',
+          boxShadow: '0 6px 20px rgba(0, 0, 0, 0.35)',
+          pointerEvents: 'none',
           animation: 'fadeIn 0.3s ease',
           zIndex: 10
         }}>
