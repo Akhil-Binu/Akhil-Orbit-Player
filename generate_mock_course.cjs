@@ -326,11 +326,48 @@ Advanced Formats,Unit 3,45 mins,Advanced,Active
 Quizzes & Self Checks,Unit 4,20 mins,Intermediate,Planned`
 );
 
-// Create Sample XLSX Spreadsheet
-function createSampleXlsx() {
-  const XLSX = require('xlsx');
-  const wb = XLSX.utils.book_new();
-  
+// Create Sample XLSX Spreadsheet using JSZip (valid multi-sheet OOXML)
+async function createSampleXlsx() {
+  const JSZip = require('jszip');
+  const zip = new JSZip();
+
+  const escapeXml = (val) =>
+    String(val)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+
+  const colLetter = (idx) => {
+    let s = '';
+    while (idx >= 0) {
+      s = String.fromCharCode((idx % 26) + 65) + s;
+      idx = Math.floor(idx / 26) - 1;
+    }
+    return s;
+  };
+
+  const buildSheetXml = (rows) => {
+    const rowXml = rows
+      .map((row, rIdx) => {
+        const cells = row
+          .map((cell, cIdx) => {
+            const ref = `${colLetter(cIdx)}${rIdx + 1}`;
+            if (typeof cell === 'number') {
+              return `<c r="${ref}"><v>${cell}</v></c>`;
+            }
+            return `<c r="${ref}" t="inlineStr"><is><t>${escapeXml(cell)}</t></is></c>`;
+          })
+          .join('');
+        return `<row r="${rIdx + 1}">${cells}</row>`;
+      })
+      .join('');
+    return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>${rowXml}</sheetData>
+</worksheet>`;
+  };
+
   // Sheet 1: Course Summary
   const summaryData = [
     ["Module", "Lessons", "Duration (min)", "Type", "Status"],
@@ -339,8 +376,6 @@ function createSampleXlsx() {
     ["Unit 3: Advanced Formats", 4, 75, "Advanced", "Planned"],
     ["Total", 14, 180, "Full Course", "Active"]
   ];
-  const ws1 = XLSX.utils.aoa_to_sheet(summaryData);
-  XLSX.utils.book_append_sheet(wb, ws1, "Summary");
 
   // Sheet 2: Student Scores
   const scoresData = [
@@ -350,10 +385,39 @@ function createSampleXlsx() {
     ["Liam Chen", 100, 96, 98, "98.0%"],
     ["Zoe Bennett", 90, 85, 89, "88.0%"]
   ];
-  const ws2 = XLSX.utils.aoa_to_sheet(scoresData);
-  XLSX.utils.book_append_sheet(wb, ws2, "Grades");
 
-  const buffer = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
+  zip.file("[Content_Types].xml", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>`);
+
+  zip.file("_rels/.rels", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>`);
+
+  zip.file("xl/workbook.xml", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="Summary" sheetId="1" r:id="rId1"/>
+    <sheet name="Grades" sheetId="2" r:id="rId2"/>
+  </sheets>
+</workbook>`);
+
+  zip.file("xl/_rels/workbook.xml.rels", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
+</Relationships>`);
+
+  zip.file("xl/worksheets/sheet1.xml", buildSheetXml(summaryData));
+  zip.file("xl/worksheets/sheet2.xml", buildSheetXml(scoresData));
+
+  const buffer = await zip.generateAsync({ type: 'nodebuffer' });
   const xlsxPath = path.join(targetDir, '02_Core Mechanics', '2.5 - Student Performance & Metrics.xlsx');
   fs.writeFileSync(xlsxPath, buffer);
   console.log(`Created file: ${xlsxPath}`);
@@ -623,7 +687,7 @@ function createSampleLegacyFiles() {
 }
 
 async function runGenerators() {
-  createSampleXlsx();
+  await createSampleXlsx();
   createSamplePdf();
   createSampleLegacyFiles();
   await createSamplePptx();

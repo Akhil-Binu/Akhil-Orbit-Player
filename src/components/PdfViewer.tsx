@@ -161,7 +161,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
 
     let isCancelled = false;
     const container = continuousContainerRef.current;
-    container.innerHTML = '';
+    container.textContent = '';
 
     const renderAllPages = async () => {
       for (let pageNum = 1; pageNum <= pdfDoc.numPages; pageNum++) {
@@ -246,7 +246,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
       gap: '16px'
     }}>
       {/* Top Header Controls Bar */}
-      <div style={{
+      <div className="viewer-header-bar" style={{
         padding: '12px 20px',
         background: 'var(--bg-card)',
         border: '1px solid var(--border-color)',
@@ -516,16 +516,10 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
           </button>
         </div>
       ) : (
-        <div style={{
-          flex: 1,
-          display: 'grid',
-          gridTemplateColumns: numPages > 1 ? '180px 1fr' : '1fr',
-          gap: '16px',
-          minHeight: '0'
-        }}>
+        <div className={`viewer-split-pdf viewer-canvas-responsive${numPages > 1 ? '' : ' single-page'}`}>
           {/* Left Thumbnail Strip (If Multi-page) */}
           {numPages > 1 && (
-            <div style={{
+            <div className="viewer-thumb-rail-pdf" style={{
               background: 'var(--bg-card)',
               border: '1px solid var(--border-color)',
               borderRadius: '16px',

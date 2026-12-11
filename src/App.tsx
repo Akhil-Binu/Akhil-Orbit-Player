@@ -3,8 +3,9 @@ import {
   FolderOpen, UploadCloud, GraduationCap, ChevronLeft, 
   ChevronRight, CheckCircle2, Bookmark, FileText, Sparkles, BookOpen,
   Music, HelpCircle, Link2, ExternalLink, PanelRightClose, PanelRightOpen,
-  Lock, ShieldCheck
+  Lock, ShieldCheck, Radio, Globe, Play, Trash2, X, ListVideo, Monitor
 } from 'lucide-react';
+import { ScreencastModal } from './components/ScreencastModal';
 import { parseDirectory, parseFileList, buildCourseDataFromFolder, getFileObject } from './utils/fileSystem';
 import type { CourseData, CourseFile } from './utils/fileSystem';
 import { Sidebar } from './components/Sidebar';
@@ -14,7 +15,18 @@ import { BookmarksPanel } from './components/BookmarksPanel';
 import { ArchiveViewer } from './components/ArchiveViewer';
 import { DocumentViewer } from './components/DocumentViewer';
 import type { VideoBookmark } from './components/BookmarksPanel';
-import { detectEmbeddedAudioTracks, srtToVtt } from './utils/mediaMetadata';
+import { convertSubtitleToVtt } from './utils/mediaMetadata';
+import { transcodeUniversalAudioFile, type CodecJobProgress } from './utils/codecEngine';
+import {
+  DEMO_STREAMS,
+  createSingleStreamCourse,
+  parseM3uPlaylist,
+  isIptvChannelPlaylist,
+  getRecentStreams,
+  saveRecentStream,
+  removeRecentStream,
+  type RecentStreamItem
+} from './utils/streamUtils';
 import { 
   exportEncryptedOrbitCourse, 
   importEncryptedOrbitCourse, 
@@ -27,23 +39,53 @@ export default function App() {
   const [currentContentUrl, setCurrentContentUrl] = useState<string | null>(null);
   const [currentTextContent, setCurrentTextContent] = useState<string>('');
   const [currentFileObject, setCurrentFileObject] = useState<File | null>(null);
+  const [audioTranscodeProgress, setAudioTranscodeProgress] = useState<CodecJobProgress | null>(null);
+  const [isAudioTranscoded, setIsAudioTranscoded] = useState<boolean>(false);
+
+  // Network Streaming / IPTV Modal states
+  const [showStreamModal, setShowStreamModal] = useState<boolean>(false);
+  const [streamUrlInput, setStreamUrlInput] = useState<string>('');
+  const [streamTitleInput, setStreamTitleInput] = useState<string>('');
+  const [streamModalError, setStreamModalError] = useState<string>('');
+  const [isLoadingStreamUrl, setIsLoadingStreamUrl] = useState<boolean>(false);
+  const [recentStreams, setRecentStreams] = useState<RecentStreamItem[]>(() => getRecentStreams());
+  const [showScreencastModal, setShowScreencastModal] = useState<boolean>(false);
   
   // Track completions and bookmarks in LocalStorage
   const [completedLessons, setCompletedLessons] = useState<Record<string, boolean>>({});
   const [bookmarks, setBookmarks] = useState<VideoBookmark[]>([]);
   const [videoCurrentTime, setVideoCurrentTime] = useState<number>(0);
   
-  // Layout states
-  const [isSidebarOpen, setIsSidebarOpen] = useState(true);
+  // Layout states (auto-collapse drawers on mobile/tablet so main player gets full width)
+  const [isSidebarOpen, setIsSidebarOpen] = useState<boolean>(() => {
+    if (typeof window !== 'undefined') return window.innerWidth > 1024;
+    return true;
+  });
   const [isRightPanelOpen, setIsRightPanelOpen] = useState<boolean>(() => {
+    if (typeof window !== 'undefined' && window.innerWidth <= 1024) return false;
     const saved = localStorage.getItem('orbit_show_right_panel');
     return saved !== null ? saved === 'true' : true;
   });
   const [rightPanelTab, setRightPanelTab] = useState<'notes' | 'bookmarks'>('notes');
 
   useEffect(() => {
-    localStorage.setItem('orbit_show_right_panel', String(isRightPanelOpen));
+    if (typeof window === 'undefined' || window.innerWidth > 1024) {
+      localStorage.setItem('orbit_show_right_panel', String(isRightPanelOpen));
+    }
   }, [isRightPanelOpen]);
+
+  // Auto-collapse drawers if viewport shrinks below tablet breakpoint
+  useEffect(() => {
+    const mq = window.matchMedia('(max-width: 1024px)');
+    const handleChange = (e: MediaQueryListEvent) => {
+      if (e.matches) {
+        setIsSidebarOpen(false);
+        setIsRightPanelOpen(false);
+      }
+    };
+    mq.addEventListener('change', handleChange);
+    return () => mq.removeEventListener('change', handleChange);
+  }, []);
   const [isLoading, setIsLoading] = useState(false);
   const [cryptoProgress, setCryptoProgress] = useState<{ active: boolean; percent: number; status: string } | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -153,8 +195,10 @@ export default function App() {
     setIsLoading(true);
     try {
       // Clear previous URL & subtitles & audio tracks & file objects immediately
-      if (currentContentUrl) {
+      if (currentContentUrl && currentContentUrl.startsWith('blob:')) {
         URL.revokeObjectURL(currentContentUrl);
+      }
+      if (currentContentUrl) {
         setCurrentContentUrl(null);
       }
       currentSubtitles.forEach(track => URL.revokeObjectURL(track.url));
@@ -165,27 +209,93 @@ export default function App() {
       setCurrentAudioTracks([]);
       setCurrentTextContent('');
       setCurrentFileObject(null);
+      setAudioTranscodeProgress(null);
+      setIsAudioTranscoded(false);
+
+      // Direct Network Stream Lesson (HLS .m3u8, MPEG-DASH .mpd, HTTP-FLV, HTTP-TS, IPTV channel, Direct URL)
+      if (lesson.streamUrl) {
+        setCurrentFileObject(null);
+        setCurrentContentUrl(lesson.streamUrl);
+        setCurrentLesson(lesson);
+        return;
+      }
 
       const fileObj = await getFileObject(lesson);
 
-      if (['video', 'audio', 'pdf', 'image', 'html'].includes(lesson.type)) {
-        const url = URL.createObjectURL(fileObj);
-        setCurrentContentUrl(url);
+      // Local .strm stream shortcut file (contains an HTTP/HTTPS stream URL)
+      if (lesson.type === 'stream') {
+        const raw = (await fileObj.text()).trim();
+        const urlMatch = raw.match(/https?:\/\/[^\s"'<>]+/i);
+        if (urlMatch) {
+          setCurrentFileObject(null);
+          setCurrentContentUrl(urlMatch[0]);
+          setCurrentLesson({ ...lesson, type: 'video', streamUrl: urlMatch[0] });
+          return;
+        }
+      }
 
-        // Load subtitle tracks if video
+      // Local .m3u / .m3u8 / .mpd playlist inside a local folder
+      if (lesson.type === 'playlist') {
+        const raw = await fileObj.text();
+        if (isIptvChannelPlaylist(raw)) {
+          const parsedCourse = parseM3uPlaylist(raw, fileObj.name);
+          if (parsedCourse.flatLessons.length > 0) {
+            setCourseData(parsedCourse);
+            loadLesson(parsedCourse.flatLessons[0]);
+            return;
+          }
+        }
+        const urlMatch = raw.match(/https?:\/\/[^\s"'<>]+/i);
+        if (urlMatch) {
+          setCurrentFileObject(null);
+          setCurrentContentUrl(urlMatch[0]);
+          setCurrentLesson({ ...lesson, type: 'video', streamUrl: urlMatch[0] });
+          return;
+        }
+      }
+
+      if (['video', 'audio', 'pdf', 'image', 'html'].includes(lesson.type)) {
+        const ext = fileObj.name.split('.').pop()?.toLowerCase() || '';
+        const needsAudioTranscode =
+          lesson.type === 'audio' &&
+          ['wma', 'ac3', 'eac3', 'dts', 'alac', 'aiff', 'aif', 'ape', 'wv', 'amr', 'mka', 'caf', 'mp2', 'spx'].includes(ext);
+
+        if (needsAudioTranscode) {
+          setCurrentFileObject(fileObj);
+          setCurrentLesson(lesson);
+          setAudioTranscodeProgress({
+            stage: 'loading-core',
+            progress: 5,
+            message: `Decoding ${ext.toUpperCase()} audio via Universal Codec Engine...`
+          });
+          try {
+            const decodedUrl = await transcodeUniversalAudioFile(fileObj, (p) => setAudioTranscodeProgress(p));
+            setCurrentContentUrl(decodedUrl);
+            setIsAudioTranscoded(true);
+          } catch (err) {
+            console.warn('Universal audio transcode failed, falling back to raw URL:', err);
+            setCurrentContentUrl(URL.createObjectURL(fileObj));
+          } finally {
+            setAudioTranscodeProgress(null);
+          }
+          return;
+        }
+
+        const url = URL.createObjectURL(fileObj);
+        // Atomically bind fileObj, URL, and lesson together so VideoPlayer never mounts with fileObj=null!
+        setCurrentFileObject(fileObj);
+        setCurrentContentUrl(url);
+        setCurrentLesson(lesson);
+
+        // Load subtitle tracks if video (supports .vtt, .srt, .ass, .ssa, .sbv, .lrc)
         if (lesson.type === 'video' && lesson.subtitles && lesson.subtitles.length > 0) {
           const resolvedTracks = await Promise.all(
             lesson.subtitles.map(async (track) => {
               const trackFile = await getFileObject(track as any);
-              let trackUrl: string;
-              if (trackFile.name.toLowerCase().endsWith('.srt')) {
-                const srtText = await trackFile.text();
-                const vttText = srtToVtt(srtText);
-                const vttBlob = new Blob([vttText], { type: 'text/vtt' });
-                trackUrl = URL.createObjectURL(vttBlob);
-              } else {
-                trackUrl = URL.createObjectURL(trackFile);
-              }
+              const rawText = await trackFile.text();
+              const vttText = convertSubtitleToVtt(rawText, trackFile.name);
+              const vttBlob = new Blob([vttText], { type: 'text/vtt' });
+              const trackUrl = URL.createObjectURL(vttBlob);
               return {
                 label: track.label,
                 srclang: track.srclang,
@@ -196,40 +306,24 @@ export default function App() {
           setCurrentSubtitles(resolvedTracks);
         }
 
-        // Load companion and embedded container audio tracks if video
-        if (lesson.type === 'video') {
-          // 1. Companion audio files from course folder
-          const companionTracks = lesson.audioTracks && lesson.audioTracks.length > 0
-            ? await Promise.all(
-                lesson.audioTracks.map(async (track) => {
-                  const trackFile = await getFileObject(track as any);
-                  const trackUrl = URL.createObjectURL(trackFile);
-                  return {
-                    id: track.id,
-                    label: track.label,
-                    language: track.language,
-                    url: trackUrl,
-                    isExternal: true
-                  };
-                })
-              )
-            : [];
-
-          // 2. Embedded container audio tracks (VLC parity for MP4/MOV/MKV/WebM)
-          const embeddedTracks = await detectEmbeddedAudioTracks(fileObj);
-          const mappedEmbeddedTracks = embeddedTracks.map((et, idx) => ({
-            id: et.id,
-            label: et.label,
-            language: et.language,
-            languageCode: et.languageCode,
-            codec: et.codec,
-            isEmbedded: true,
-            embeddedIndex: idx,
-            trackId: et.trackId
-          }));
-
-          setCurrentAudioTracks([...mappedEmbeddedTracks, ...companionTracks]);
+        // Load companion audio files from course folder (VideoPlayer inspects embedded container streams directly)
+        if (lesson.type === 'video' && lesson.audioTracks && lesson.audioTracks.length > 0) {
+          const companionTracks = await Promise.all(
+            lesson.audioTracks.map(async (track) => {
+              const trackFile = await getFileObject(track as any);
+              const trackUrl = URL.createObjectURL(trackFile);
+              return {
+                id: track.id,
+                label: track.label,
+                language: track.language,
+                url: trackUrl,
+                isExternal: true
+              };
+            })
+          );
+          setCurrentAudioTracks(companionTracks);
         }
+        return;
       } else if (lesson.type === 'subtitle') {
         const text = await fileObj.text();
         const htmlContent = convertVttToHtml(text, lesson.name);
@@ -452,6 +546,20 @@ export default function App() {
     setBookmarks([]);
   };
 
+  const handlePlayRecordedScreencast = (file: File) => {
+    try {
+      const data = parseFileList([file]);
+      setCourseData(data);
+      if (data.flatLessons.length > 0) {
+        loadLesson(data.flatLessons[0]);
+      }
+      showToast(`Loaded screencast: ${file.name}`);
+    } catch (err) {
+      console.error('Failed to load recorded screencast:', err);
+      showToast('Failed to open recorded screencast.');
+    }
+  };
+
   // Navigate to Next/Prev lesson
   const handleNavigateLesson = (direction: 'next' | 'prev') => {
     if (!courseData || !currentLesson) return;
@@ -537,7 +645,7 @@ export default function App() {
         ) : null;
         
       case 'audio':
-        return currentContentUrl ? (
+        return (currentContentUrl || audioTranscodeProgress) ? (
           <div style={{
             display: 'flex',
             flexDirection: 'column',
@@ -566,19 +674,55 @@ export default function App() {
             </div>
             <div>
               <h3 style={{ fontSize: '1.25rem', fontWeight: 600, marginBottom: '6px' }}>{currentLesson.name}</h3>
-              <p style={{ fontSize: '0.88rem', color: 'var(--text-secondary)' }}>Audio Lesson</p>
+              <p style={{ fontSize: '0.88rem', color: 'var(--text-secondary)' }}>
+                {isAudioTranscoded ? 'Audio Lesson • Decoded via Universal Codec Engine (AAC)' : 'Audio Lesson'}
+              </p>
             </div>
-            <audio 
-              src={currentContentUrl} 
-              controls 
-              style={{ width: '100%', maxWidth: '400px' }}
-              onPlay={() => setIsAudioPlaying(true)}
-              onPause={() => setIsAudioPlaying(false)}
-              onEnded={() => {
-                setIsAudioPlaying(false);
-                handleToggleCompleted(currentLesson.path);
-              }}
-            />
+            {audioTranscodeProgress ? (
+              <div style={{ width: '100%', maxWidth: '380px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                <div style={{ fontSize: '0.84rem', color: '#a5b4fc', fontWeight: 500 }}>
+                  {audioTranscodeProgress.message}
+                </div>
+                <div style={{ width: '100%', height: '6px', borderRadius: '999px', background: 'rgba(255,255,255,0.1)', overflow: 'hidden' }}>
+                  <div style={{
+                    width: `${Math.max(5, audioTranscodeProgress.progress)}%`,
+                    height: '100%',
+                    background: 'var(--gradient-accent)',
+                    transition: 'width 0.2s ease'
+                  }} />
+                </div>
+              </div>
+            ) : currentContentUrl ? (
+              <audio 
+                src={currentContentUrl} 
+                controls 
+                style={{ width: '100%', maxWidth: '400px' }}
+                onPlay={() => setIsAudioPlaying(true)}
+                onPause={() => setIsAudioPlaying(false)}
+                onError={async () => {
+                  if (!currentFileObject || isAudioTranscoded || audioTranscodeProgress) return;
+                  setAudioTranscodeProgress({
+                    stage: 'loading-core',
+                    progress: 5,
+                    message: `Decoding ${currentFileObject.name} via Universal Codec Engine...`
+                  });
+                  try {
+                    const decodedUrl = await transcodeUniversalAudioFile(currentFileObject, (p) => setAudioTranscodeProgress(p));
+                    if (currentContentUrl) URL.revokeObjectURL(currentContentUrl);
+                    setCurrentContentUrl(decodedUrl);
+                    setIsAudioTranscoded(true);
+                  } catch (err) {
+                    console.warn('Audio fallback transcode failed:', err);
+                  } finally {
+                    setAudioTranscodeProgress(null);
+                  }
+                }}
+                onEnded={() => {
+                  setIsAudioPlaying(false);
+                  handleToggleCompleted(currentLesson.path);
+                }}
+              />
+            ) : null}
             <button 
               onClick={() => handleToggleCompleted(currentLesson.path)}
               style={{
@@ -613,7 +757,7 @@ export default function App() {
               background: '#ffffff'
             }}
             title={currentLesson.name}
-            sandbox="allow-scripts allow-same-origin allow-forms"
+            sandbox="allow-scripts allow-forms"
           />
         ) : null;
         
@@ -777,28 +921,30 @@ export default function App() {
                 </p>
               </div>
               <div style={{ display: 'flex', gap: '12px' }}>
-                <a
-                  href={currentContentUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  style={{
-                    background: 'var(--gradient-accent)',
-                    color: 'white',
-                    textDecoration: 'none',
-                    padding: '10px 20px',
-                    borderRadius: '8px',
-                    fontSize: '0.9rem',
-                    fontWeight: 600,
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: '8px',
-                    boxShadow: 'var(--shadow-sm)',
-                    cursor: 'pointer'
-                  }}
-                >
-                  Open in New Tab
-                  <ExternalLink size={14} />
-                </a>
+                {isSafeHttpUrl(currentContentUrl) && (
+                  <a
+                    href={currentContentUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    style={{
+                      background: 'var(--gradient-accent)',
+                      color: 'white',
+                      textDecoration: 'none',
+                      padding: '10px 20px',
+                      borderRadius: '8px',
+                      fontSize: '0.9rem',
+                      fontWeight: 600,
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '8px',
+                      boxShadow: 'var(--shadow-sm)',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    Open in New Tab
+                    <ExternalLink size={14} />
+                  </a>
+                )}
                 <button 
                   onClick={() => handleToggleCompleted(currentLesson.path)}
                   style={{
@@ -823,14 +969,17 @@ export default function App() {
             </div>
             
             {/* Attempt frame preview */}
-            <div style={{ flex: 1, position: 'relative', borderRadius: '16px', overflow: 'hidden', border: '1px solid var(--border-color)' }}>
-              <iframe
-                src={currentContentUrl}
-                style={{ width: '100%', height: '100%', background: 'white' }}
-                title={currentLesson.name}
-                sandbox="allow-scripts allow-same-origin allow-forms"
-              />
-            </div>
+            {isSafeHttpUrl(currentContentUrl) && (
+              <div style={{ flex: 1, position: 'relative', borderRadius: '16px', overflow: 'hidden', border: '1px solid var(--border-color)' }}>
+                <iframe
+                  src={currentContentUrl}
+                  style={{ width: '100%', height: '100%', background: 'white' }}
+                  title={currentLesson.name}
+                  referrerPolicy="no-referrer"
+                  sandbox="allow-scripts allow-forms allow-popups"
+                />
+              </div>
+            )}
           </div>
         ) : null;
 
@@ -846,7 +995,7 @@ export default function App() {
               background: '#09090b'
             }}
             title={currentLesson.name}
-            sandbox="allow-scripts allow-same-origin"
+            sandbox=""
           />
         ) : null;
         
@@ -942,21 +1091,18 @@ export default function App() {
     }
   };
 
-  // Simple Markdown text renderer helper
+  // Simple Markdown text renderer helper (escapes all HTML special chars first)
   const parseMarkdownText = (md: string) => {
     if (!md) return '';
-    let html = md
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;');
-    
+    let html = escapeHtml(md);
+
+    html = html.replace(/```(\w*)\n([\s\S]*?)```/g, '<pre><code>$2</code></pre>');
     html = html.replace(/^### (.*)$/gm, '<h3>$1</h3>');
     html = html.replace(/^## (.*)$/gm, '<h2>$1</h2>');
     html = html.replace(/^# (.*)$/gm, '<h1>$1</h1>');
     html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
     html = html.replace(/\*([^*]+)\*/g, '<em>$1</em>');
     html = html.replace(/`([^`]+)`/g, '<code>$1</code>');
-    html = html.replace(/```(\w*)\n([\s\S]*?)```/g, '<pre><code>$2</code></pre>');
     html = html.replace(/^- (.*)$/gm, '<li>$1</li>');
     html = html.replace(/(<li>.*<\/li>)/g, '<ul>$1</ul>');
     html = html.replace(/<\/ul>\s*<ul>/g, '');
@@ -1068,30 +1214,379 @@ export default function App() {
     </>
   );
 
+  // Network Stream & IPTV Playlist Handlers (VLC "Open Network Stream")
+  const handlePlayNetworkStream = async (rawUrl: string, customTitle?: string) => {
+    const cleanUrl = rawUrl.trim();
+    if (!cleanUrl) {
+      setStreamModalError('Please enter a valid stream URL (HLS .m3u8, DASH .mpd, IPTV .m3u, FLV, TS, or MP4).');
+      return;
+    }
+    if (!/^https?:\/\//i.test(cleanUrl)) {
+      setStreamModalError('Stream URL must start with http:// or https://');
+      return;
+    }
+
+    setStreamModalError('');
+    setIsLoadingStreamUrl(true);
+
+    try {
+      // Check if URL is an IPTV .m3u channel playlist
+      const lower = cleanUrl.toLowerCase();
+      if (lower.endsWith('.m3u') || lower.includes('.m3u?')) {
+        try {
+          const resp = await fetch(cleanUrl);
+          if (resp.ok) {
+            const text = await resp.text();
+            if (isIptvChannelPlaylist(text)) {
+              const playlistCourse = parseM3uPlaylist(text, customTitle || 'IPTV Playlist');
+              if (playlistCourse.flatLessons.length > 0) {
+                setRecentStreams(saveRecentStream(cleanUrl, customTitle || playlistCourse.title));
+                setCourseData(playlistCourse);
+                setShowStreamModal(false);
+                setStreamUrlInput('');
+                setStreamTitleInput('');
+                loadLesson(playlistCourse.flatLessons[0]);
+                return;
+              }
+            }
+          }
+        } catch {
+          // If CORS blocks fetching .m3u, fall through to direct playback attempt
+        }
+      }
+
+      const streamCourse = createSingleStreamCourse(cleanUrl, customTitle);
+      setRecentStreams(saveRecentStream(cleanUrl, customTitle));
+      setCourseData(streamCourse);
+      setShowStreamModal(false);
+      setStreamUrlInput('');
+      setStreamTitleInput('');
+      if (streamCourse.flatLessons.length > 0) {
+        loadLesson(streamCourse.flatLessons[0]);
+      }
+    } catch (err: any) {
+      setStreamModalError(err?.message || 'Failed to open network stream.');
+    } finally {
+      setIsLoadingStreamUrl(false);
+    }
+  };
+
+  const handleOpenM3uPlaylistFile = async (file: File) => {
+    setStreamModalError('');
+    try {
+      const text = await file.text();
+      if (isIptvChannelPlaylist(text)) {
+        const playlistCourse = parseM3uPlaylist(text, file.name);
+        if (playlistCourse.flatLessons.length > 0) {
+          setCourseData(playlistCourse);
+          setShowStreamModal(false);
+          loadLesson(playlistCourse.flatLessons[0]);
+          return;
+        }
+      }
+      const urlMatch = text.match(/https?:\/\/[^\s"'<>]+/i);
+      if (urlMatch) {
+        await handlePlayNetworkStream(urlMatch[0], file.name.replace(/\.[^/.]+$/, ''));
+      } else {
+        setStreamModalError('No playable http(s):// stream URLs were found inside this playlist file.');
+      }
+    } catch (err: any) {
+      setStreamModalError(err?.message || 'Could not read playlist file.');
+    }
+  };
+
+  const renderNetworkStreamModal = () => {
+    if (!showStreamModal) return null;
+    return (
+      <div
+        className="modal-backdrop"
+        onClick={() => setShowStreamModal(false)}
+        style={{
+          zIndex: 100
+        }}
+      >
+        <div
+          className="glass-panel modal-dialog"
+          onClick={(e) => e.stopPropagation()}
+          style={{
+            maxWidth: '580px',
+            padding: '24px',
+            background: 'rgba(16, 17, 25, 0.97)',
+            border: '1px solid rgba(6, 182, 212, 0.35)',
+            boxShadow: '0 24px 60px rgba(0, 0, 0, 0.75)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '18px'
+          }}
+        >
+          {/* Header */}
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', borderBottom: '1px solid rgba(255,255,255,0.08)', paddingBottom: '12px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+              <div style={{
+                width: '36px',
+                height: '36px',
+                borderRadius: '10px',
+                background: 'linear-gradient(135deg, rgba(6, 182, 212, 0.25), rgba(59, 130, 246, 0.25))',
+                border: '1px solid rgba(6, 182, 212, 0.4)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center'
+              }}>
+                <Radio size={18} color="#22d3ee" />
+              </div>
+              <div>
+                <h2 style={{ fontSize: '1.05rem', fontWeight: 700, color: '#ffffff' }}>Open Network Stream</h2>
+                <p style={{ fontSize: '0.76rem', color: 'var(--text-secondary)' }}>
+                  HLS (.m3u8) • MPEG-DASH (.mpd) • HTTP-FLV / TS • IPTV (.m3u) • Direct URL
+                </p>
+              </div>
+            </div>
+            <button
+              onClick={() => setShowStreamModal(false)}
+              style={{ background: 'none', border: 'none', color: 'var(--text-secondary)', cursor: 'pointer', padding: '6px' }}
+            >
+              <X size={18} />
+            </button>
+          </div>
+
+          {/* Stream URL Input Form */}
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              handlePlayNetworkStream(streamUrlInput, streamTitleInput);
+            }}
+            style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}
+          >
+            <div>
+              <label style={{ display: 'block', fontSize: '0.74rem', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '5px' }}>
+                Network Stream URL
+              </label>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <div style={{ position: 'relative', flex: 1 }}>
+                  <Globe size={15} style={{ position: 'absolute', left: '12px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-muted)' }} />
+                  <input
+                    type="url"
+                    required
+                    autoFocus
+                    placeholder="https://example.com/live/master.m3u8 or manifest.mpd"
+                    value={streamUrlInput}
+                    onChange={(e) => setStreamUrlInput(e.target.value)}
+                    style={{ width: '100%', paddingLeft: '36px', fontSize: '0.86rem' }}
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="stream-title-row">
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <label style={{ display: 'block', fontSize: '0.74rem', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '5px' }}>
+                  Title (Optional)
+                </label>
+                <input
+                  type="text"
+                  placeholder="e.g. Live Lecture / Channel Name"
+                  value={streamTitleInput}
+                  onChange={(e) => setStreamTitleInput(e.target.value)}
+                  style={{ width: '100%', fontSize: '0.84rem' }}
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={isLoadingStreamUrl}
+                style={{
+                  background: 'linear-gradient(135deg, #06b6d4 0%, #3b82f6 100%)',
+                  color: '#ffffff',
+                  border: 'none',
+                  borderRadius: '8px',
+                  padding: '10px 20px',
+                  fontSize: '0.86rem',
+                  fontWeight: 600,
+                  cursor: isLoadingStreamUrl ? 'wait' : 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '7px',
+                  height: '42px',
+                  whiteSpace: 'nowrap'
+                }}
+              >
+                <Play size={15} fill="white" />
+                {isLoadingStreamUrl ? 'Opening...' : 'Play Stream'}
+              </button>
+            </div>
+
+            {streamModalError && (
+              <div style={{
+                padding: '8px 12px',
+                borderRadius: '8px',
+                background: 'rgba(239, 68, 68, 0.14)',
+                border: '1px solid rgba(239, 68, 68, 0.35)',
+                color: '#fca5a5',
+                fontSize: '0.78rem'
+              }}>
+                {streamModalError}
+              </div>
+            )}
+          </form>
+
+          {/* Load Local M3U / IPTV Playlist */}
+          <div className="stream-playlist-row" style={{ padding: '10px 12px', borderRadius: '10px', background: 'rgba(255,255,255,0.03)', border: '1px solid rgba(255,255,255,0.08)' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+              <ListVideo size={18} color="#818cf8" />
+              <div>
+                <div style={{ fontSize: '0.82rem', fontWeight: 600, color: '#ffffff' }}>Load IPTV / Channel Playlist</div>
+                <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>Open a local .m3u, .m3u8, or .strm playlist into the sidebar</div>
+              </div>
+            </div>
+            <label style={{
+              background: 'rgba(99, 102, 241, 0.16)',
+              border: '1px solid rgba(99, 102, 241, 0.4)',
+              color: '#c7d2fe',
+              borderRadius: '8px',
+              padding: '6px 12px',
+              fontSize: '0.76rem',
+              fontWeight: 600,
+              cursor: 'pointer',
+              whiteSpace: 'nowrap'
+            }}>
+              Browse .m3u
+              <input
+                type="file"
+                accept=".m3u,.m3u8,.strm"
+                style={{ display: 'none' }}
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  if (f) handleOpenM3uPlaylistFile(f);
+                  e.target.value = '';
+                }}
+              />
+            </label>
+          </div>
+
+          {/* Demo Adaptive Streams */}
+          <div>
+            <div style={{ fontSize: '0.7rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.06em', color: 'var(--text-muted)', marginBottom: '8px' }}>
+              Instant Demo Adaptive Streams
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+              {DEMO_STREAMS.map((demo) => (
+                <button
+                  key={demo.url}
+                  onClick={() => handlePlayNetworkStream(demo.url, demo.title)}
+                  style={{
+                    width: '100%',
+                    textAlign: 'left',
+                    background: 'rgba(255,255,255,0.03)',
+                    border: '1px solid rgba(255,255,255,0.08)',
+                    borderRadius: '8px',
+                    padding: '9px 12px',
+                    cursor: 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '10px',
+                    transition: 'all 0.15s'
+                  }}
+                  onMouseEnter={(e) => {
+                    e.currentTarget.style.background = 'rgba(6, 182, 212, 0.1)';
+                    e.currentTarget.style.borderColor = 'rgba(6, 182, 212, 0.35)';
+                  }}
+                  onMouseLeave={(e) => {
+                    e.currentTarget.style.background = 'rgba(255,255,255,0.03)';
+                    e.currentTarget.style.borderColor = 'rgba(255,255,255,0.08)';
+                  }}
+                >
+                  <div>
+                    <div style={{ fontSize: '0.82rem', fontWeight: 600, color: '#ffffff' }}>{demo.title}</div>
+                    <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>{demo.description}</div>
+                  </div>
+                  <span style={{
+                    fontSize: '0.68rem',
+                    fontWeight: 600,
+                    padding: '3px 8px',
+                    borderRadius: '999px',
+                    background: 'rgba(6, 182, 212, 0.16)',
+                    color: '#67e8f9',
+                    whiteSpace: 'nowrap'
+                  }}>
+                    {demo.badge}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Recent Streams History */}
+          {recentStreams.length > 0 && (
+            <div>
+              <div style={{ fontSize: '0.7rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.06em', color: 'var(--text-muted)', marginBottom: '8px' }}>
+                Recent Streams
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '5px', maxHeight: '150px', overflowY: 'auto' }}>
+                {recentStreams.map((item) => (
+                  <div
+                    key={item.url}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: '8px',
+                      padding: '7px 10px',
+                      borderRadius: '8px',
+                      background: 'rgba(255,255,255,0.03)',
+                      border: '1px solid rgba(255,255,255,0.06)'
+                    }}
+                  >
+                    <button
+                      onClick={() => handlePlayNetworkStream(item.url, item.title)}
+                      style={{
+                        flex: 1,
+                        background: 'none',
+                        border: 'none',
+                        textAlign: 'left',
+                        cursor: 'pointer',
+                        overflow: 'hidden'
+                      }}
+                    >
+                      <div style={{ fontSize: '0.8rem', fontWeight: 600, color: '#ffffff', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                        {item.title}
+                      </div>
+                      <div style={{ fontSize: '0.68rem', color: 'var(--text-muted)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                        [{item.protocol.toUpperCase()}] {item.url}
+                      </div>
+                    </button>
+                    <button
+                      onClick={() => setRecentStreams(removeRecentStream(item.url))}
+                      title="Remove from recent streams"
+                      style={{ background: 'none', border: 'none', color: 'var(--text-muted)', cursor: 'pointer', padding: '4px' }}
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  };
+
   // Render upload landing page if no course is loaded
   if (!courseData) {
     return (
       <div 
+        className="landing-wrapper"
         onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
         onDragLeave={() => setDragOver(false)}
         onDrop={handleDrop}
         style={{
-          display: 'flex',
-          flexDirection: 'column',
-          alignItems: 'center',
-          justifyContent: 'center',
-          minHeight: '100vh',
-          padding: '24px',
           background: dragOver ? 'rgba(99, 102, 241, 0.05)' : 'transparent',
           transition: 'background 0.2s'
         }}
       >
         <div 
-          className="glass-panel"
+          className="glass-panel landing-card"
           style={{
-            width: '100%',
-            maxWidth: '560px',
-            padding: '40px',
             textAlign: 'center',
             display: 'flex',
             flexDirection: 'column',
@@ -1117,8 +1612,8 @@ export default function App() {
           </div>
 
           <div>
-            <h1 style={{ fontSize: '2rem', fontWeight: 700, letterSpacing: '-0.02em', display: 'flex', alignItems: 'center', gap: '8px', justifyContent: 'center' }}>
-              Akhil Orbit Player <Sparkles size={20} style={{ color: 'var(--color-primary)' }} />
+            <h1 className="landing-title">
+              Akhil Orbit Player <Sparkles size={20} style={{ color: 'var(--color-primary)', flexShrink: 0 }} />
             </h1>
             <p style={{ color: 'var(--text-secondary)', marginTop: '8px', fontSize: '0.95rem', lineHeight: '1.5' }}>
               Load, play, and organize course contents directly from your local folders. Fast, private, and fully offline.
@@ -1223,6 +1718,53 @@ export default function App() {
               />
             </label>
 
+            {/* Open Single Video / Media File */}
+            <label
+              style={{
+                background: 'rgba(255,255,255,0.03)',
+                color: 'var(--text-primary)',
+                border: '1px solid var(--border-color)',
+                padding: '12px 20px',
+                borderRadius: '10px',
+                fontWeight: 500,
+                fontSize: '0.9rem',
+                cursor: 'pointer',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: '8px',
+                transition: 'all 0.2s'
+              }}
+              onMouseEnter={(e) => {
+                e.currentTarget.style.borderColor = 'var(--border-highlight)';
+                e.currentTarget.style.background = 'rgba(255,255,255,0.05)';
+              }}
+              onMouseLeave={(e) => {
+                e.currentTarget.style.borderColor = 'var(--border-color)';
+                e.currentTarget.style.background = 'rgba(255,255,255,0.03)';
+              }}
+            >
+              <Play size={16} style={{ color: '#818cf8' }} />
+              Open Single Video / Media File
+              <input
+                type="file"
+                accept="video/*,audio/*,.mkv,.mp4,.avi,.wmv,.flv,.ts,.m2ts,.mov,.webm,.m4v,.vob,.mpg,.mpeg,.3gp,.mp3,.flac,.wma,.ac3,.eac3,.dts,.ogg,.opus"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) {
+                    const fakeFileList = e.target.files!;
+                    const data = parseFileList(fakeFileList);
+                    setCourseData(data);
+                    if (data.flatLessons.length > 0) {
+                      loadLesson(data.flatLessons[0]);
+                    }
+                  }
+                  e.target.value = '';
+                }}
+                style={{ display: 'none' }}
+              />
+            </label>
+
             {/* Open Encrypted .orbit File */}
             <label
               style={{
@@ -1263,6 +1805,73 @@ export default function App() {
                 style={{ display: 'none' }}
               />
             </label>
+
+            {/* Open Network Stream (HLS / MPEG-DASH / IPTV / Direct URL) */}
+            <button
+              onClick={() => {
+                setStreamModalError('');
+                setShowStreamModal(true);
+              }}
+              style={{
+                background: 'linear-gradient(135deg, rgba(6, 182, 212, 0.12) 0%, rgba(59, 130, 246, 0.12) 100%)',
+                color: 'white',
+                border: '1px solid rgba(6, 182, 212, 0.4)',
+                padding: '14px 20px',
+                borderRadius: '10px',
+                fontWeight: 600,
+                fontSize: '0.92rem',
+                cursor: 'pointer',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: '8px',
+                boxShadow: '0 0 15px rgba(6, 182, 212, 0.15)',
+                transition: 'all 0.2s ease'
+              }}
+              onMouseEnter={(e) => {
+                e.currentTarget.style.borderColor = '#22d3ee';
+                e.currentTarget.style.transform = 'translateY(-1px)';
+              }}
+              onMouseLeave={(e) => {
+                e.currentTarget.style.borderColor = 'rgba(6, 182, 212, 0.4)';
+                e.currentTarget.style.transform = 'none';
+              }}
+            >
+              <Radio size={18} style={{ color: '#22d3ee' }} />
+              Open Network Stream (HLS / DASH / IPTV)
+            </button>
+
+            {/* Record Screencast (Screen / Window / Tab + Mic & System Audio) */}
+            <button
+              onClick={() => setShowScreencastModal(true)}
+              style={{
+                background: 'linear-gradient(135deg, rgba(244, 63, 94, 0.12) 0%, rgba(168, 85, 247, 0.12) 100%)',
+                color: 'white',
+                border: '1px solid rgba(244, 63, 94, 0.4)',
+                padding: '14px 20px',
+                borderRadius: '10px',
+                fontWeight: 600,
+                fontSize: '0.92rem',
+                cursor: 'pointer',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: '8px',
+                boxShadow: '0 0 15px rgba(244, 63, 94, 0.14)',
+                transition: 'all 0.2s ease'
+              }}
+              onMouseEnter={(e) => {
+                e.currentTarget.style.borderColor = '#fb7185';
+                e.currentTarget.style.transform = 'translateY(-1px)';
+              }}
+              onMouseLeave={(e) => {
+                e.currentTarget.style.borderColor = 'rgba(244, 63, 94, 0.4)';
+                e.currentTarget.style.transform = 'none';
+              }}
+            >
+              <Monitor size={18} style={{ color: '#fb7185' }} />
+              Record Screencast (Screen / Window / Tab)
+            </button>
           </div>
 
           <div style={{
@@ -1274,37 +1883,99 @@ export default function App() {
             width: '100%'
           }}>
             Drag and drop a folder or <strong>.orbit</strong> file here to load instantly.<br />
-            Supported: Encrypted .orbit containers, Videos, PDFs, Markdown, Audio, Code, and Office docs.
+            Supported: Live & VOD Streams (HLS .m3u8, DASH .mpd, IPTV .m3u), Screencasting & Cast to TV, MKV/AVI/MP4 (E-AC-3, DTS, HEVC), .orbit, PDFs & Code.
           </div>
         </div>
+
+        {/* Open Source Footer */}
+        <footer style={{
+          marginTop: '20px',
+          paddingBottom: '8px',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          flexWrap: 'wrap',
+          gap: '8px',
+          width: '100%',
+          maxWidth: '560px'
+        }}>
+          <a
+            href="https://github.com/Akhil-Binu/Akhil-Orbit-Player"
+            target="_blank"
+            rel="noopener noreferrer"
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '8px',
+              padding: '7px 14px',
+              borderRadius: '999px',
+              background: 'rgba(255, 255, 255, 0.04)',
+              border: '1px solid var(--border-color)',
+              color: 'var(--text-secondary)',
+              textDecoration: 'none',
+              fontSize: '0.78rem',
+              fontWeight: 500,
+              transition: 'all 0.2s ease'
+            }}
+            onMouseEnter={(e) => {
+              e.currentTarget.style.background = 'rgba(99, 102, 241, 0.12)';
+              e.currentTarget.style.borderColor = 'rgba(99, 102, 241, 0.45)';
+              e.currentTarget.style.color = '#ffffff';
+            }}
+            onMouseLeave={(e) => {
+              e.currentTarget.style.background = 'rgba(255, 255, 255, 0.04)';
+              e.currentTarget.style.borderColor = 'var(--border-color)';
+              e.currentTarget.style.color = 'var(--text-secondary)';
+            }}
+          >
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" style={{ flexShrink: 0 }}>
+              <path d="M12 0C5.37 0 0 5.37 0 12c0 5.31 3.435 9.795 8.205 11.385.6.105.825-.255.825-.57 0-.285-.015-1.23-.015-2.235-3.015.555-3.795-.735-4.035-1.41-.135-.345-.72-1.41-1.23-1.695-.42-.225-1.02-.78-.015-.795.945-.015 1.62.87 1.845 1.23 1.08 1.815 2.805 1.305 3.495.99.105-.78.42-1.305.765-1.605-2.67-.3-5.46-1.335-5.46-5.925 0-1.305.465-2.385 1.23-3.225-.12-.3-.54-1.53.12-3.18 0 0 1.005-.315 3.3 1.23.96-.27 1.98-.405 3-.405s2.04.135 3 .405c2.295-1.56 3.3-1.23 3.3-1.23.66 1.65.24 2.88.12 3.18.765.84 1.23 1.905 1.23 3.225 0 4.605-2.805 5.625-5.475 5.925.435.375.81 1.095.81 2.22 0 1.605-.015 2.895-.015 3.3 0 .315.225.69.825.57A12.02 12.02 0 0 0 24 12c0-6.63-5.37-12-12-12z" />
+            </svg>
+            <span style={{
+              fontSize: '0.68rem',
+              fontWeight: 700,
+              textTransform: 'uppercase',
+              letterSpacing: '0.05em',
+              padding: '2px 7px',
+              borderRadius: '999px',
+              background: 'rgba(16, 185, 129, 0.16)',
+              border: '1px solid rgba(16, 185, 129, 0.4)',
+              color: '#34d399'
+            }}>
+              Open Source
+            </span>
+            <span>Akhil-Binu/Akhil-Orbit-Player</span>
+            <ExternalLink size={12} style={{ opacity: 0.75, flexShrink: 0 }} />
+          </a>
+        </footer>
         {renderCryptoOverlays()}
+        {renderNetworkStreamModal()}
+        <ScreencastModal
+          isOpen={showScreencastModal}
+          onClose={() => setShowScreencastModal(false)}
+          onPlayRecordedFile={handlePlayRecordedScreencast}
+        />
       </div>
     );
   }
 
   // Render course main dashboard player interface
   return (
-    <div style={{
-      display: 'flex',
-      height: '100vh',
-      width: '100vw',
-      overflow: 'hidden',
-      backgroundColor: 'var(--bg-dark)'
-    }}>
+    <div className="app-shell">
+      {/* Mobile/Tablet Drawer Backdrop */}
+      {(isSidebarOpen || (currentLesson && isRightPanelOpen)) && (
+        <div
+          className="app-drawer-backdrop"
+          onClick={() => {
+            setIsSidebarOpen(false);
+            setIsRightPanelOpen(false);
+          }}
+        />
+      )}
+
       {/* Sidebar Panel */}
       {isSidebarOpen && (
-        <div className="glass-panel" style={{
-          width: '320px',
-          height: '100%',
-          borderRadius: 0,
-          borderTop: 'none',
-          borderBottom: 'none',
-          borderLeft: 'none',
-          padding: '20px',
-          display: 'flex',
-          flexDirection: 'column',
-          flexShrink: 0
-        }}>
+        <div className="glass-panel app-sidebar-drawer">
           {/* Header Action buttons */}
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', gap: '8px' }}>
             <button
@@ -1325,42 +1996,66 @@ export default function App() {
               All Courses
             </button>
 
-            {/* Export Encrypted .orbit Button */}
-            <button
-              onClick={handleExportEncryptedCourse}
-              title="Export this course as an encrypted .orbit container (Can only be opened in Orbit Player)"
-              style={{
-                background: 'rgba(139, 92, 246, 0.12)',
-                border: '1px solid rgba(139, 92, 246, 0.35)',
-                color: '#c4b5fd',
-                borderRadius: '6px',
-                padding: '4px 9px',
-                fontSize: '0.74rem',
-                fontWeight: 600,
-                cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                gap: '5px',
-                transition: 'all 0.15s ease'
-              }}
-              onMouseEnter={(e) => {
-                e.currentTarget.style.background = 'rgba(139, 92, 246, 0.25)';
-                e.currentTarget.style.color = 'white';
-              }}
-              onMouseLeave={(e) => {
-                e.currentTarget.style.background = 'rgba(139, 92, 246, 0.12)';
-                e.currentTarget.style.color = '#c4b5fd';
-              }}
-            >
-              <Lock size={12} />
-              <span>Export .orbit</span>
-            </button>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+              {/* Export Encrypted .orbit Button */}
+              <button
+                onClick={handleExportEncryptedCourse}
+                title="Export this course as an encrypted .orbit container (Can only be opened in Orbit Player)"
+                style={{
+                  background: 'rgba(139, 92, 246, 0.12)',
+                  border: '1px solid rgba(139, 92, 246, 0.35)',
+                  color: '#c4b5fd',
+                  borderRadius: '6px',
+                  padding: '4px 9px',
+                  fontSize: '0.74rem',
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '5px',
+                  transition: 'all 0.15s ease'
+                }}
+                onMouseEnter={(e) => {
+                  e.currentTarget.style.background = 'rgba(139, 92, 246, 0.25)';
+                  e.currentTarget.style.color = 'white';
+                }}
+                onMouseLeave={(e) => {
+                  e.currentTarget.style.background = 'rgba(139, 92, 246, 0.12)';
+                  e.currentTarget.style.color = '#c4b5fd';
+                }}
+              >
+                <Lock size={12} />
+                <span>Export .orbit</span>
+              </button>
+
+              {/* Mobile/Tablet Close Drawer Button */}
+              <button
+                className="app-drawer-close-btn"
+                onClick={() => setIsSidebarOpen(false)}
+                title="Close Sidebar"
+                style={{
+                  background: 'rgba(255,255,255,0.06)',
+                  border: '1px solid var(--border-color)',
+                  color: 'var(--text-secondary)',
+                  borderRadius: '6px',
+                  padding: '5px',
+                  cursor: 'pointer'
+                }}
+              >
+                <X size={15} />
+              </button>
+            </div>
           </div>
 
           <Sidebar
             courseData={courseData}
             currentLesson={currentLesson}
-            onSelectLesson={loadLesson}
+            onSelectLesson={(lesson) => {
+              loadLesson(lesson);
+              if (typeof window !== 'undefined' && window.innerWidth <= 1024) {
+                setIsSidebarOpen(false);
+              }
+            }}
             completedLessons={completedLessons}
             onToggleCompleted={handleToggleCompleted}
           />
@@ -1368,216 +2063,259 @@ export default function App() {
       )}
 
       {/* Main Core Viewer Section */}
-      <div style={{
-        flex: 1,
-        display: 'flex',
-        flexDirection: 'column',
-        height: '100%',
-        position: 'relative',
-        padding: '24px',
-        backgroundColor: 'rgba(0,0,0,0.1)'
-      }}>
+      <div className="app-main-stage">
         {/* Top bar controls */}
-        <div style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          marginBottom: '16px',
-          zIndex: 4
-        }}>
-          {/* Collapse sidebar button */}
-          <button
-            onClick={() => setIsSidebarOpen(!isSidebarOpen)}
-            title={isSidebarOpen ? "Collapse Course Sidebar ([)" : "Expand Course Sidebar ([)"}
-            style={{
-              background: 'var(--bg-panel)',
-              border: '1px solid var(--border-color)',
-              color: 'var(--text-primary)',
-              borderRadius: '8px',
-              width: '36px',
-              height: '36px',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              cursor: 'pointer'
-            }}
-          >
-            {isSidebarOpen ? <ChevronLeft size={18} /> : <ChevronRight size={18} />}
-          </button>
+        <div className="app-topbar">
+          {/* Left cluster: Sidebar toggle + Brand chip + Progress pill */}
+          <div className="app-topbar-left">
+            <button
+              onClick={() => {
+                setIsSidebarOpen(prev => {
+                  const next = !prev;
+                  if (next && typeof window !== 'undefined' && window.innerWidth <= 1024) {
+                    setIsRightPanelOpen(false);
+                  }
+                  return next;
+                });
+              }}
+              title={isSidebarOpen ? "Collapse Course Sidebar ([)" : "Expand Course Sidebar ([)"}
+              style={{
+                background: 'rgba(255, 255, 255, 0.05)',
+                border: '1px solid rgba(255, 255, 255, 0.09)',
+                color: 'var(--text-primary)',
+                borderRadius: '9px',
+                width: '34px',
+                height: '34px',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                cursor: 'pointer',
+                flexShrink: 0,
+                transition: 'all var(--transition-fast)'
+              }}
+            >
+              {isSidebarOpen ? <ChevronLeft size={17} /> : <ChevronRight size={17} />}
+            </button>
 
-          {/* Header Course Progress Bar */}
+            <button
+              className="app-topbar-brand"
+              onClick={handleCloseCourse}
+              title="Back to Home / All Courses"
+            >
+              <span style={{
+                width: '24px',
+                height: '24px',
+                borderRadius: '7px',
+                background: 'var(--gradient-accent)',
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                boxShadow: '0 0 12px rgba(99, 102, 241, 0.35)'
+              }}>
+                <GraduationCap size={14} color="#ffffff" />
+              </span>
+              <span className="app-topbar-brand-text">Orbit Player</span>
+            </button>
+          </div>
+
+          {/* Course Progress Bar (inline on desktop, neat full-width row on mobile) */}
           {courseData && (
-            <div style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: '12px',
-              flex: 1,
-              maxWidth: '320px',
-              margin: '0 24px',
-              background: 'rgba(255, 255, 255, 0.02)',
-              padding: '6px 12px',
-              borderRadius: '20px',
-              border: '1px solid var(--border-color)',
-              backdropFilter: 'blur(8px)'
-            }}>
-              <span style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', whiteSpace: 'nowrap', fontWeight: 500 }}>
-                Course Progress: {percentComplete}%
+            <div className="app-topbar-progress">
+              <span style={{ fontSize: '0.76rem', color: 'var(--text-secondary)', whiteSpace: 'nowrap', fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}>
+                <span className="app-topbar-label-desktop" style={{ fontWeight: 500 }}>Progress </span>
+                <span style={{ color: '#e4e4e7' }}>{percentComplete}%</span>
               </span>
               <div style={{
                 flex: 1,
                 height: '6px',
-                background: 'rgba(255, 255, 255, 0.06)',
-                borderRadius: '3px',
+                background: 'rgba(255, 255, 255, 0.08)',
+                borderRadius: '999px',
                 overflow: 'hidden'
               }}>
                 <div style={{
                   width: `${percentComplete}%`,
                   height: '100%',
                   background: 'var(--gradient-accent)',
-                  borderRadius: '3px',
-                  boxShadow: '0 0 8px rgba(99, 102, 241, 0.3)',
+                  borderRadius: '999px',
+                  boxShadow: '0 0 10px rgba(99, 102, 241, 0.5)',
                   transition: 'width 0.4s ease'
                 }} />
               </div>
             </div>
           )}
 
-          {/* Navigation Controls */}
+          {/* Navigation & Action Controls */}
           {currentLesson && (
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <button
-                disabled={isFirstLesson()}
-                onClick={() => handleNavigateLesson('prev')}
-                style={{
-                  background: 'var(--bg-panel)',
-                  border: '1px solid var(--border-color)',
-                  color: isFirstLesson() ? 'var(--text-muted)' : 'var(--text-primary)',
-                  borderRadius: '8px',
-                  padding: '6px 12px',
-                  fontSize: '0.82rem',
-                  fontWeight: 500,
-                  cursor: isFirstLesson() ? 'default' : 'pointer',
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '4px',
-                  opacity: isFirstLesson() ? 0.5 : 1
-                }}
-              >
-                <ChevronLeft size={14} />
-                Prev
-              </button>
-              <button
-                disabled={isLastLesson()}
-                onClick={() => handleNavigateLesson('next')}
-                style={{
-                  background: 'var(--bg-panel)',
-                  border: '1px solid var(--border-color)',
-                  color: isLastLesson() ? 'var(--text-muted)' : 'var(--text-primary)',
-                  borderRadius: '8px',
-                  padding: '6px 12px',
-                  fontSize: '0.82rem',
-                  fontWeight: 500,
-                  cursor: isLastLesson() ? 'default' : 'pointer',
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '4px',
-                  opacity: isLastLesson() ? 0.5 : 1
-                }}
-              >
-                Next
-                <ChevronRight size={14} />
-              </button>
-
-              <div style={{ width: '1px', height: '20px', background: 'var(--border-color)', margin: '0 2px' }} />
+            <div className="app-topbar-actions">
+              {/* Segmented Prev / Next Pill */}
+              <div className="app-topbar-segmented">
+                <button
+                  className="app-topbar-btn"
+                  disabled={isFirstLesson()}
+                  onClick={() => handleNavigateLesson('prev')}
+                  title="Previous Lesson"
+                  style={{
+                    background: 'transparent',
+                    border: 'none',
+                    borderRadius: 0,
+                    color: isFirstLesson() ? 'var(--text-muted)' : 'var(--text-primary)',
+                    padding: '0 11px',
+                    fontSize: '0.8rem',
+                    fontWeight: 500,
+                    cursor: isFirstLesson() ? 'default' : 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '4px',
+                    opacity: isFirstLesson() ? 0.4 : 1
+                  }}
+                >
+                  <ChevronLeft size={14} />
+                  <span className="app-topbar-label">Prev</span>
+                </button>
+                <div style={{ width: '1px', height: '16px', background: 'rgba(255, 255, 255, 0.1)' }} />
+                <button
+                  className="app-topbar-btn"
+                  disabled={isLastLesson()}
+                  onClick={() => handleNavigateLesson('next')}
+                  title="Next Lesson"
+                  style={{
+                    background: 'transparent',
+                    border: 'none',
+                    borderRadius: 0,
+                    color: isLastLesson() ? 'var(--text-muted)' : 'var(--text-primary)',
+                    padding: '0 11px',
+                    fontSize: '0.8rem',
+                    fontWeight: 500,
+                    cursor: isLastLesson() ? 'default' : 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '4px',
+                    opacity: isLastLesson() ? 0.4 : 1
+                  }}
+                >
+                  <span className="app-topbar-label">Next</span>
+                  <ChevronRight size={14} />
+                </button>
+              </div>
 
               {/* Mark as Completed Button */}
               <button
+                className="app-topbar-btn"
                 onClick={() => handleToggleCompleted(currentLesson.path)}
                 title={completedLessons[currentLesson.path] ? "Mark as Incomplete" : "Mark as Completed"}
                 style={{
                   background: completedLessons[currentLesson.path] 
-                    ? 'rgba(16, 185, 129, 0.15)' 
-                    : 'var(--bg-panel)',
+                    ? 'rgba(16, 185, 129, 0.16)' 
+                    : 'rgba(255, 255, 255, 0.04)',
                   border: completedLessons[currentLesson.path] 
-                    ? '1px solid rgba(16, 185, 129, 0.4)' 
-                    : '1px solid var(--border-color)',
-                  color: completedLessons[currentLesson.path] ? '#34d399' : 'var(--text-secondary)',
-                  borderRadius: '8px',
-                  padding: '6px 14px',
-                  fontSize: '0.82rem',
+                    ? '1px solid rgba(16, 185, 129, 0.45)' 
+                    : '1px solid rgba(255, 255, 255, 0.09)',
+                  color: completedLessons[currentLesson.path] ? '#34d399' : '#d4d4d8',
+                  padding: '0 12px',
+                  fontSize: '0.8rem',
                   fontWeight: 600,
                   cursor: 'pointer',
                   display: 'flex',
                   alignItems: 'center',
                   gap: '6px',
-                  transition: 'all var(--transition-fast)',
-                  boxShadow: completedLessons[currentLesson.path] ? '0 0 10px rgba(16, 185, 129, 0.12)' : 'none'
-                }}
-                onMouseEnter={(e) => {
-                  if (!completedLessons[currentLesson.path]) {
-                    e.currentTarget.style.color = 'var(--text-primary)';
-                    e.currentTarget.style.borderColor = 'rgba(255, 255, 255, 0.2)';
-                  }
-                }}
-                onMouseLeave={(e) => {
-                  if (!completedLessons[currentLesson.path]) {
-                    e.currentTarget.style.color = 'var(--text-secondary)';
-                    e.currentTarget.style.borderColor = 'var(--border-color)';
-                  }
+                  boxShadow: completedLessons[currentLesson.path] ? '0 0 12px rgba(16, 185, 129, 0.16)' : 'none'
                 }}
               >
-                <CheckCircle2 size={15} style={{ color: completedLessons[currentLesson.path] ? '#10b981' : 'currentColor' }} />
-                <span>{completedLessons[currentLesson.path] ? 'Completed' : 'Mark as Completed'}</span>
+                <CheckCircle2 size={14} style={{ color: completedLessons[currentLesson.path] ? '#10b981' : 'currentColor' }} />
+                <span className="app-topbar-label">{completedLessons[currentLesson.path] ? 'Completed' : 'Complete'}</span>
               </button>
 
-              <div style={{ width: '1px', height: '20px', background: 'var(--border-color)', margin: '0 2px' }} />
+              <div className="app-topbar-divider" />
 
-              {/* Turn off/on Notes & Bookmarks Button */}
+              {/* Open Network Stream Quick Trigger */}
               <button
-                onClick={() => setIsRightPanelOpen(!isRightPanelOpen)}
-                title={isRightPanelOpen ? "Turn off Notes & Bookmarks section (])" : "Turn on Notes & Bookmarks section (])"}
+                className="app-topbar-btn"
+                onClick={() => {
+                  setStreamModalError('');
+                  setShowStreamModal(true);
+                }}
+                title="Open Network Stream (HLS / DASH / IPTV URL)"
                 style={{
-                  background: isRightPanelOpen ? 'rgba(99, 102, 241, 0.12)' : 'var(--bg-panel)',
-                  border: isRightPanelOpen ? '1px solid rgba(99, 102, 241, 0.35)' : '1px solid var(--border-color)',
-                  color: isRightPanelOpen ? 'var(--color-primary)' : 'var(--text-secondary)',
-                  borderRadius: '8px',
-                  padding: '6px 12px',
-                  fontSize: '0.82rem',
-                  fontWeight: 500,
+                  background: 'rgba(6, 182, 212, 0.12)',
+                  border: '1px solid rgba(6, 182, 212, 0.35)',
+                  color: '#67e8f9',
+                  padding: '0 11px',
+                  fontSize: '0.79rem',
+                  fontWeight: 600,
                   cursor: 'pointer',
                   display: 'flex',
                   alignItems: 'center',
-                  gap: '6px',
-                  transition: 'all var(--transition-fast)'
+                  gap: '6px'
                 }}
               >
-                {isRightPanelOpen ? <PanelRightClose size={15} /> : <PanelRightOpen size={15} />}
-                <span>{isRightPanelOpen ? 'Turn Off Notes' : 'Notes & Bookmarks'}</span>
+                <Radio size={14} />
+                <span className="app-topbar-label">Stream</span>
+              </button>
+
+              {/* Record Screencast Quick Trigger */}
+              <button
+                className="app-topbar-btn"
+                onClick={() => setShowScreencastModal(true)}
+                title="Record Screencast (Screen / Window / Tab with System Audio & Mic)"
+                style={{
+                  background: 'rgba(244, 63, 94, 0.12)',
+                  border: '1px solid rgba(244, 63, 94, 0.35)',
+                  color: '#fda4af',
+                  padding: '0 11px',
+                  fontSize: '0.79rem',
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '6px'
+                }}
+              >
+                <Monitor size={14} />
+                <span className="app-topbar-label">Screencast</span>
+              </button>
+
+              {/* Turn off/on Notes & Bookmarks Button */}
+              <button
+                className="app-topbar-btn"
+                onClick={() => {
+                  setIsRightPanelOpen(prev => {
+                    const next = !prev;
+                    if (next && typeof window !== 'undefined' && window.innerWidth <= 1024) {
+                      setIsSidebarOpen(false);
+                    }
+                    return next;
+                  });
+                }}
+                title={isRightPanelOpen ? "Turn off Notes & Bookmarks section (])" : "Turn on Notes & Bookmarks section (])"}
+                style={{
+                  background: isRightPanelOpen ? 'rgba(99, 102, 241, 0.18)' : 'rgba(255, 255, 255, 0.04)',
+                  border: isRightPanelOpen ? '1px solid rgba(99, 102, 241, 0.45)' : '1px solid rgba(255, 255, 255, 0.09)',
+                  color: isRightPanelOpen ? '#a5b4fc' : '#d4d4d8',
+                  padding: '0 11px',
+                  fontSize: '0.79rem',
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '6px'
+                }}
+              >
+                {isRightPanelOpen ? <PanelRightClose size={14} /> : <PanelRightOpen size={14} />}
+                <span className="app-topbar-label">Notes</span>
               </button>
             </div>
           )}
         </div>
 
         {/* Content Box */}
-        <div style={{ flex: 1, height: '0px' }}>
+        <div className="app-content-box">
           {renderContent()}
         </div>
       </div>
 
       {/* Right Interaction Panel (Notes & Bookmarks) */}
       {currentLesson && isRightPanelOpen && (
-        <div className="glass-panel" style={{
-          width: '320px',
-          height: '100%',
-          borderRadius: 0,
-          borderTop: 'none',
-          borderBottom: 'none',
-          borderRight: 'none',
-          padding: '20px',
-          display: 'flex',
-          flexDirection: 'column',
-          flexShrink: 0
-        }}>
+        <div className="glass-panel app-right-drawer">
           {/* Panel Selector tabs + Close button */}
           <div style={{
             display: 'flex',
@@ -1687,6 +2425,12 @@ export default function App() {
         </div>
       )}
       {renderCryptoOverlays()}
+      {renderNetworkStreamModal()}
+      <ScreencastModal
+        isOpen={showScreencastModal}
+        onClose={() => setShowScreencastModal(false)}
+        onPlayRecordedFile={handlePlayRecordedScreencast}
+      />
     </div>
   );
 }
@@ -1734,14 +2478,33 @@ function parseVttCues(vttText: string): VttCue[] {
   return cues;
 }
 
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function isSafeHttpUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
 function convertVttToHtml(vttText: string, fileName: string): string {
   const cues = parseVttCues(vttText);
+  const safeFileName = escapeHtml(fileName);
   return `
 <!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <title>Transcript: ${fileName}</title>
+  <title>Transcript: ${safeFileName}</title>
   <style>
     body {
       font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -1783,9 +2546,9 @@ function convertVttToHtml(vttText: string, fileName: string): string {
   </style>
 </head>
 <body>
-  <h1>Transcript: ${fileName}</h1>
+  <h1>Transcript: ${safeFileName}</h1>
   ${cues.length === 0 ? '<p style="color: #71717a; font-style: italic;">No speech cues detected in VTT file.</p>' : ''}
-  ${cues.map(cue => '<div class="cue"><span class="timestamp">' + cue.start.split('.')[0] + '</span><p class="text">' + cue.text + '</p></div>').join('')}
+  ${cues.map(cue => '<div class="cue"><span class="timestamp">' + escapeHtml(cue.start.split('.')[0]) + '</span><p class="text">' + escapeHtml(cue.text) + '</p></div>').join('')}
 </body>
 </html>
   `.trim();
@@ -1793,7 +2556,6 @@ function convertVttToHtml(vttText: string, fileName: string): string {
 
 function parseUrlContent(content: string): string {
   const match = content.match(/URL\s*=\s*(https?:\/\/[^\s\r\n]+)/i);
-  if (match) return match[1];
-  const fallback = content.match(/(https?:\/\/[^\s\r\n]+)/i);
-  return fallback ? fallback[1] : '';
+  const candidate = match ? match[1] : (content.match(/(https?:\/\/[^\s\r\n]+)/i)?.[1] || '');
+  return isSafeHttpUrl(candidate) ? candidate : '';
 }

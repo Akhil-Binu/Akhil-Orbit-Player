@@ -1,7 +1,7 @@
 /**
- * Universal media metadata parser and audio track extractor
- * Inspects MP4/MOV, MKV/WebM, AVI, and MPEG-TS containers directly in the browser
- * to detect and extract embedded audio tracks identical to VLC Player.
+ * Universal media metadata parser, codec capability prober, and audio/subtitle utilities
+ * Inspects MP4/MOV, MKV/WebM, AVI, MPEG-TS, FLV, WMV/ASF, MPEG-PS/VOB, and OGG containers
+ * directly in the browser for VLC-grade codec visibility and playback routing.
  */
 
 export interface DetectedAudioTrack {
@@ -11,9 +11,52 @@ export interface DetectedAudioTrack {
   language?: string;
   languageCode?: string;
   codec?: string;
+  codecRaw?: string;
   channels?: number;
   sampleRate?: number;
+  browserSupported?: boolean;
   isEmbedded: true;
+}
+
+export interface DetectedVideoTrack {
+  trackId: number;
+  codec: string;
+  codecRaw?: string;
+  width?: number;
+  height?: number;
+  browserSupported: boolean;
+}
+
+export interface DetectedSubtitleTrack {
+  id: string;
+  trackId: number;
+  streamIndex: number; // 0-based subtitle stream index for FFmpeg (-map 0:s:<idx>)
+  label: string;
+  language?: string;
+  languageCode?: string;
+  codec: string;
+  textBased: boolean;
+}
+
+export type PlaybackEngineType =
+  | 'native'
+  | 'hls'
+  | 'dash'
+  | 'mpegts'
+  | 'ffmpeg-audio-bridge'
+  | 'ffmpeg-remux'
+  | 'ffmpeg-transcode';
+
+export interface MediaContainerInfo {
+  container: string;
+  extension: string;
+  fileSize: number;
+  videoTracks: DetectedVideoTrack[];
+  audioTracks: DetectedAudioTrack[];
+  subtitleTracks: DetectedSubtitleTrack[];
+  containerSupported: boolean;
+  recommendedEngine: PlaybackEngineType;
+  reason: string;
 }
 
 const LANGUAGE_MAP: Record<string, string> = {
@@ -33,7 +76,18 @@ const LANGUAGE_MAP: Record<string, string> = {
   pan: 'Punjabi', pa: 'Punjabi',
   tam: 'Tamil', ta: 'Tamil',
   tel: 'Telugu', te: 'Telugu',
+  mal: 'Malayalam', ml: 'Malayalam',
+  kan: 'Kannada', kn: 'Kannada',
   mar: 'Marathi', mr: 'Marathi',
+  guj: 'Gujarati', gu: 'Gujarati',
+  ori: 'Odia', or: 'Odia',
+  urd: 'Urdu', ur: 'Urdu',
+  nep: 'Nepali', ne: 'Nepali',
+  sin: 'Sinhala', si: 'Sinhala',
+  fas: 'Persian', per: 'Persian', fa: 'Persian',
+  heb: 'Hebrew', he: 'Hebrew',
+  msa: 'Malay', may: 'Malay', ms: 'Malay',
+  fil: 'Filipino', tgl: 'Tagalog', tl: 'Tagalog',
   tur: 'Turkish', tr: 'Turkish',
   vie: 'Vietnamese', vi: 'Vietnamese',
   nld: 'Dutch', nl: 'Dutch', dut: 'Dutch',
@@ -551,24 +605,42 @@ function parseMatroskaAudioTracksFromBuffer(buffer: ArrayBuffer): DetectedAudioT
           // Collect Audio tracks (TrackType === 2)
           if (trackType === 2) {
             let readableCodec = codecId.replace(/^A_/, '');
-            if (readableCodec.includes('AAC')) readableCodec = 'AAC';
-            else if (readableCodec.includes('EAC3')) readableCodec = 'E-AC-3';
-            else if (readableCodec.includes('AC3')) readableCodec = 'AC-3';
-            else if (readableCodec.includes('OPUS')) readableCodec = 'Opus';
-            else if (readableCodec.includes('VORBIS')) readableCodec = 'Vorbis';
-            else if (readableCodec.includes('FLAC')) readableCodec = 'FLAC';
-            else if (readableCodec.includes('MPEG/L3')) readableCodec = 'MP3';
-            else if (readableCodec.includes('DTS')) readableCodec = 'DTS';
-            else if (readableCodec.includes('TRUEHD')) readableCodec = 'TrueHD';
+            const upperCid = codecId.toUpperCase();
+            if (upperCid.includes('AAC')) readableCodec = 'AAC';
+            else if (upperCid.includes('EAC3') || upperCid.includes('E-AC3') || upperCid.includes('EC-3') || upperCid.includes('A/52 B')) readableCodec = 'E-AC-3';
+            else if (upperCid.includes('AC3') || upperCid.includes('A/52')) readableCodec = 'AC-3';
+            else if (upperCid.includes('OPUS')) readableCodec = 'Opus';
+            else if (upperCid.includes('VORBIS')) readableCodec = 'Vorbis';
+            else if (upperCid.includes('FLAC')) readableCodec = 'FLAC';
+            else if (upperCid.includes('MPEG/L3')) readableCodec = 'MP3';
+            else if (upperCid.includes('MPEG/L2')) readableCodec = 'MP2';
+            else if (upperCid.includes('DTS')) readableCodec = 'DTS';
+            else if (upperCid.includes('TRUEHD') || upperCid.includes('MLP')) readableCodec = 'TrueHD';
+            else if (upperCid.includes('PCM')) readableCodec = 'PCM';
+            else if (upperCid.includes('ALAC')) readableCodec = 'ALAC';
+            else if (upperCid.includes('MS/ACM') || upperCid.includes('WMA')) readableCodec = 'WMA';
 
             const langName = resolveLanguageName(language);
-            const channelDesc = channels === 1 ? 'Mono' : channels === 2 ? 'Stereo' : channels === 6 ? '5.1' : `${channels}ch`;
-            // Priority: Release group track name exactly like VLC
-            const label = trackName
-              ? trackName
-              : (language !== 'und'
-                  ? `Track ${trackNumber}: ${langName} (${readableCodec} ${channelDesc})`
-                  : `Track ${trackNumber}: Audio Track ${trackNumber} (${readableCodec} ${channelDesc})`);
+            const channelDesc = channels === 1 ? 'Mono' : channels === 2 ? 'Stereo' : channels === 6 ? '5.1' : channels === 8 ? '7.1' : `${channels}ch`;
+            // Include both language/codec details and release/track description (like VLC)
+            const codecSuffix = `(${readableCodec} ${channelDesc})`;
+            let label: string;
+            if (trackName) {
+              const lowerName = trackName.toLowerCase();
+              const hasLang = language !== 'und' && lowerName.includes(langName.toLowerCase());
+              const hasCodec = lowerName.includes(readableCodec.toLowerCase()) || lowerName.includes('ddp') || lowerName.includes('eac3') || lowerName.includes('ac3');
+              if (hasLang && hasCodec) {
+                label = trackName;
+              } else if (language !== 'und' && !hasLang) {
+                label = `${langName} — ${trackName} ${codecSuffix}`;
+              } else {
+                label = `${trackName} ${codecSuffix}`;
+              }
+            } else {
+              label = language !== 'und'
+                ? `Track ${trackNumber}: ${langName} ${codecSuffix}`
+                : `Track ${trackNumber}: Audio Track ${trackNumber} ${codecSuffix}`;
+            }
 
             tracks.push({
               id: `embedded_${trackNumber}`,
@@ -577,6 +649,7 @@ function parseMatroskaAudioTracksFromBuffer(buffer: ArrayBuffer): DetectedAudioT
               language: langName,
               languageCode: language !== 'und' ? language : undefined,
               codec: readableCodec,
+              codecRaw: codecId,
               channels,
               sampleRate,
               isEmbedded: true
@@ -1122,11 +1195,805 @@ export async function extractMp4AudioTrack(file: File, trackId: number): Promise
  * Convert SubRip (.srt) subtitle text to standard WebVTT (.vtt) format for HTML5 video
  */
 export function srtToVtt(srtText: string): string {
-  const normalized = srtText.replace(/\r\n|\r/g, '\n').trim();
+  const normalized = srtText.replace(/^\uFEFF/, '').replace(/\r\n|\r/g, '\n').trim();
   const vttCues = normalized.replace(/(\d{1,2}:\d{2}:\d{2}),(\d{3})/g, (_match, time, ms) => {
     const parts = time.split(':');
     const hh = parts[0].padStart(2, '0');
     return `${hh}:${parts[1]}:${parts[2]}.${ms}`;
   });
   return `WEBVTT\n\n${vttCues}`;
+}
+
+/**
+ * Convert SubStation Alpha (.ass / .ssa) subtitle text to standard WebVTT (.vtt)
+ */
+export function assToVtt(assText: string): string {
+  const lines = assText.replace(/^\uFEFF/, '').replace(/\r\n|\r/g, '\n').split('\n');
+  const cues: string[] = [];
+  let formatFields: string[] = ['Layer', 'Start', 'End', 'Style', 'Name', 'MarginL', 'MarginR', 'MarginV', 'Effect', 'Text'];
+
+  const formatAssTime = (t: string): string => {
+    const match = t.trim().match(/^(\d+):(\d{1,2}):(\d{1,2})[.:](\d{1,3})$/);
+    if (!match) return '00:00:00.000';
+    const hh = match[1].padStart(2, '0');
+    const mm = match[2].padStart(2, '0');
+    const ss = match[3].padStart(2, '0');
+    const frac = match[4].length === 2 ? `${match[4]}0` : match[4].padEnd(3, '0').slice(0, 3);
+    return `${hh}:${mm}:${ss}.${frac}`;
+  };
+
+  let inEvents = false;
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (line.toLowerCase() === '[events]') {
+      inEvents = true;
+      continue;
+    }
+    if (line.startsWith('[') && line.endsWith(']')) {
+      inEvents = false;
+      continue;
+    }
+    if (!inEvents) continue;
+
+    if (line.toLowerCase().startsWith('format:')) {
+      formatFields = line.slice(7).split(',').map(f => f.trim().toLowerCase());
+      continue;
+    }
+
+    if (line.toLowerCase().startsWith('dialogue:')) {
+      const payload = line.slice(9).trim();
+      const startIdx = formatFields.indexOf('start');
+      const endIdx = formatFields.indexOf('end');
+      const textIdx = formatFields.indexOf('text');
+      const fieldCount = textIdx >= 0 ? textIdx : formatFields.length - 1;
+
+      const parts: string[] = [];
+      let remainder = payload;
+      for (let i = 0; i < fieldCount; i++) {
+        const commaPos = remainder.indexOf(',');
+        if (commaPos === -1) break;
+        parts.push(remainder.slice(0, commaPos));
+        remainder = remainder.slice(commaPos + 1);
+      }
+      parts.push(remainder);
+
+      const startRaw = parts[startIdx >= 0 ? startIdx : 1] || '';
+      const endRaw = parts[endIdx >= 0 ? endIdx : 2] || '';
+      const textRaw = parts[textIdx >= 0 ? textIdx : parts.length - 1] || '';
+
+      const cleanText = textRaw
+        .replace(/\{[^}]*\}/g, '') // Strip ASS override tags {\pos...}, {\an8}, etc.
+        .replace(/\\N|\\n/g, '\n')
+        .replace(/\\h/g, ' ')
+        .trim();
+
+      if (startRaw && endRaw && cleanText) {
+        cues.push(`${formatAssTime(startRaw)} --> ${formatAssTime(endRaw)}\n${cleanText}`);
+      }
+    }
+  }
+
+  return `WEBVTT\n\n${cues.join('\n\n')}`;
+}
+
+/**
+ * Convert YouTube .sbv subtitle text to WebVTT
+ */
+export function sbvToVtt(sbvText: string): string {
+  const normalized = sbvText.replace(/^\uFEFF/, '').replace(/\r\n|\r/g, '\n').trim();
+  const vttCues = normalized.replace(
+    /^(\d{1,2}:\d{2}:\d{2}\.\d{3}),(\d{1,2}:\d{2}:\d{2}\.\d{3})/gm,
+    (_m, start, end) => {
+      const pad = (ts: string) => ts.split(':')[0].length === 1 ? `0${ts}` : ts;
+      return `${pad(start)} --> ${pad(end)}`;
+    }
+  );
+  return `WEBVTT\n\n${vttCues}`;
+}
+
+/**
+ * Convert .lrc lyric timestamp file to WebVTT
+ */
+export function lrcToVtt(lrcText: string): string {
+  const lines = lrcText.replace(/^\uFEFF/, '').replace(/\r\n|\r/g, '\n').split('\n');
+  const entries: Array<{ time: number; text: string }> = [];
+
+  for (const line of lines) {
+    const match = line.match(/^\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\](.*)$/);
+    if (match) {
+      const min = parseInt(match[1], 10);
+      const sec = parseInt(match[2], 10);
+      const frac = match[3] ? parseInt(match[3].padEnd(3, '0').slice(0, 3), 10) : 0;
+      const text = match[4].trim();
+      if (text) {
+        entries.push({ time: min * 60 + sec + frac / 1000, text });
+      }
+    }
+  }
+
+  const fmt = (sec: number) => {
+    const hh = Math.floor(sec / 3600).toString().padStart(2, '0');
+    const mm = Math.floor((sec % 3600) / 60).toString().padStart(2, '0');
+    const ss = Math.floor(sec % 60).toString().padStart(2, '0');
+    const ms = Math.round((sec % 1) * 1000).toString().padStart(3, '0');
+    return `${hh}:${mm}:${ss}.${ms}`;
+  };
+
+  const cues = entries.map((e, idx) => {
+    const nextTime = idx + 1 < entries.length ? entries[idx + 1].time : e.time + 4;
+    return `${fmt(e.time)} --> ${fmt(Math.max(e.time + 0.5, nextTime))}\n${e.text}`;
+  });
+  return `WEBVTT\n\n${cues.join('\n\n')}`;
+}
+
+/**
+ * Unified subtitle converter supporting .vtt, .srt, .ass, .ssa, .sbv, .lrc
+ */
+export function convertSubtitleToVtt(rawText: string, fileName: string): string {
+  const ext = fileName.split('.').pop()?.toLowerCase() || '';
+  if (ext === 'vtt' || rawText.trimStart().startsWith('WEBVTT')) return rawText;
+  if (ext === 'ass' || ext === 'ssa' || rawText.includes('[Script Info]')) return assToVtt(rawText);
+  if (ext === 'sbv') return sbvToVtt(rawText);
+  if (ext === 'lrc') return lrcToVtt(rawText);
+  return srtToVtt(rawText);
+}
+
+// ==========================================
+// 7. Browser Native Codec Capability Prober
+// ==========================================
+
+let cachedProbeVideo: HTMLVideoElement | null = null;
+function getProbeVideo(): HTMLVideoElement | null {
+  if (typeof document === 'undefined') return null;
+  if (!cachedProbeVideo) cachedProbeVideo = document.createElement('video');
+  return cachedProbeVideo;
+}
+
+export function isVideoCodecSupportedByBrowser(codec: string): boolean {
+  const v = getProbeVideo();
+  const c = codec.toUpperCase();
+  if (!v) return c.includes('H.264') || c.includes('AVC') || c.includes('VP9') || c.includes('VP8');
+
+  if (c.includes('H.264') || c.includes('AVC')) {
+    return v.canPlayType('video/mp4; codecs="avc1.42E01E"') !== '';
+  }
+  if (c.includes('H.265') || c.includes('HEVC')) {
+    return (
+      v.canPlayType('video/mp4; codecs="hvc1.1.6.L93.B0"') !== '' ||
+      v.canPlayType('video/mp4; codecs="hev1.1.6.L93.B0"') !== ''
+    );
+  }
+  if (c.includes('VP9')) {
+    return v.canPlayType('video/webm; codecs="vp9"') !== '';
+  }
+  if (c.includes('VP8')) {
+    return v.canPlayType('video/webm; codecs="vp8"') !== '';
+  }
+  if (c.includes('AV1')) {
+    return v.canPlayType('video/mp4; codecs="av01.0.04M.08"') !== '';
+  }
+  if (c.includes('THEORA')) {
+    return v.canPlayType('video/ogg; codecs="theora"') !== '';
+  }
+  // MPEG-4 Part 2 (DivX/Xvid), MPEG-2, MPEG-1, WMV, VC-1, ProRes, FLV1/Sorenson, MJPEG, RealVideo, etc.
+  return false;
+}
+
+export function isAudioCodecSupportedByBrowser(codec: string, container?: string): boolean {
+  const v = getProbeVideo();
+  const c = codec.toUpperCase();
+  const cont = (container || '').toUpperCase();
+  const isMkvOrNonMp4 =
+    cont.includes('MKV') ||
+    cont.includes('MATROSKA') ||
+    cont.includes('AVI') ||
+    cont.includes('MPEG-TS') ||
+    cont.includes('M2TS') ||
+    cont.includes('FLV') ||
+    cont.includes('WMV') ||
+    cont.includes('VOB');
+
+  // CRITICAL: Chromium / Chrome / Edge / Firefox Matroska (.mkv) demuxers NEVER decode
+  // Dolby Digital (AC-3 / A/52), Dolby Digital Plus (E-AC-3 / DDP 5.1 / A/52 B),
+  // DTS / DTS-HD, TrueHD / MLP, WMA, or MP2 inside MKV — even if Edge reports
+  // canPlayType('audio/mp4; codecs="ec-3"') === 'probably' for MP4!
+  if (
+    c.includes('E-AC-3') ||
+    c.includes('EAC3') ||
+    c.includes('EC-3') ||
+    c.includes('DDP') ||
+    c.includes('A/52') ||
+    c.includes('AC-3') ||
+    c.includes('AC3')
+  ) {
+    if (isMkvOrNonMp4) return false;
+    // Even for MP4, only allow native playback if the browser explicitly reports 'probably'
+    if (!v) return false;
+    const isEac3 = c.includes('E-AC-3') || c.includes('EAC3') || c.includes('EC-3') || c.includes('DDP') || c.includes('A/52 B');
+    return v.canPlayType(isEac3 ? 'audio/mp4; codecs="ec-3"' : 'audio/mp4; codecs="ac-3"') === 'probably';
+  }
+
+  if (c.includes('DTS') || c.includes('TRUEHD') || c.includes('MLP') || c.includes('WMA') || c.includes('AMR') || c.includes('MP2') || c.includes('APE')) {
+    return false;
+  }
+
+  if (!v) return ['AAC', 'MP3', 'OPUS', 'VORBIS', 'FLAC', 'PCM'].some(k => c.includes(k));
+
+  if (c.includes('AAC')) return v.canPlayType('audio/mp4; codecs="mp4a.40.2"') !== '';
+  if (c.includes('MP3') || c.includes('MPEG/L3')) return v.canPlayType('audio/mpeg') !== '';
+  if (c.includes('OPUS')) return v.canPlayType('audio/webm; codecs="opus"') !== '';
+  if (c.includes('VORBIS')) return v.canPlayType('audio/webm; codecs="vorbis"') !== '';
+  if (c.includes('FLAC')) return v.canPlayType('audio/flac') !== '' || v.canPlayType('audio/ogg; codecs="flac"') !== '';
+  if (c.includes('PCM') || c.includes('WAV')) return v.canPlayType('audio/wav; codecs="1"') !== '';
+  if (c.includes('ALAC')) return !isMkvOrNonMp4 && v.canPlayType('audio/mp4; codecs="alac"') === 'probably';
+  return false;
+}
+
+// ==========================================
+// 8. Full Container Codec & Stream Inspector (VLC Ctrl+J Parity)
+// ==========================================
+
+function mapMp4VideoFourcc(fourcc: string): string {
+  const f = fourcc.toLowerCase();
+  if (f === 'avc1' || f === 'avc3') return 'H.264 / AVC';
+  if (f === 'hvc1' || f === 'hev1') return 'H.265 / HEVC';
+  if (f === 'av01') return 'AV1';
+  if (f === 'vp09') return 'VP9';
+  if (f === 'vp08') return 'VP8';
+  if (f === 'mp4v') return 'MPEG-4 Visual (DivX/Xvid)';
+  if (f.startsWith('ap') && f.length === 4) return 'Apple ProRes';
+  if (f === 'mjpa' || f === 'mjpb' || f === 'jpeg') return 'MJPEG';
+  if (f === 's263' || f === 'h263') return 'H.263';
+  if (f === 'dvh1' || f === 'dvhe') return 'Dolby Vision (HEVC)';
+  return fourcc.trim().toUpperCase() || 'Video';
+}
+
+function parseMp4FullTracks(buffer: ArrayBuffer): {
+  videoTracks: DetectedVideoTrack[];
+  audioTracks: DetectedAudioTrack[];
+  subtitleTracks: DetectedSubtitleTrack[];
+} {
+  const audioTracks = parseMp4AudioTracksFromBuffer(buffer).map(t => ({
+    ...t,
+    browserSupported: isAudioCodecSupportedByBrowser(t.codec || 'AAC')
+  }));
+  const videoTracks: DetectedVideoTrack[] = [];
+  const subtitleTracks: DetectedSubtitleTrack[] = [];
+
+  const view = new DataView(buffer);
+  const rootBoxes = scanMp4Boxes(view, 0, buffer.byteLength);
+  const moov = rootBoxes.find(b => b.type === 'moov');
+  const searchStart = moov ? moov.start : 8;
+  const searchEnd = moov ? moov.end : buffer.byteLength;
+  const trakBoxes = scanMp4Boxes(view, searchStart, searchEnd).filter(b => b.type === 'trak');
+
+  let subIdx = 0;
+  for (let idx = 0; idx < trakBoxes.length; idx++) {
+    const trak = trakBoxes[idx];
+    const trakChildren = scanMp4Boxes(view, trak.start, trak.end);
+    const mdia = trakChildren.find(b => b.type === 'mdia');
+    if (!mdia) continue;
+    const mdiaChildren = scanMp4Boxes(view, mdia.start, mdia.end);
+    const hdlr = mdiaChildren.find(b => b.type === 'hdlr');
+    if (!hdlr) continue;
+
+    let handlerType = '';
+    for (let i = 0; i < 4; i++) handlerType += String.fromCharCode(view.getUint8(hdlr.start + 8 + i));
+
+    let trackId = idx + 1;
+    const tkhd = trakChildren.find(b => b.type === 'tkhd');
+    if (tkhd) {
+      const ver = view.getUint8(tkhd.start);
+      trackId = ver === 0 ? view.getUint32(tkhd.start + 12) : view.getUint32(tkhd.start + 20);
+    }
+
+    if (handlerType === 'vide') {
+      let codecRaw = 'avc1';
+      let width: number | undefined;
+      let height: number | undefined;
+
+      const minf = mdiaChildren.find(b => b.type === 'minf');
+      if (minf) {
+        const stbl = scanMp4Boxes(view, minf.start, minf.end).find(b => b.type === 'stbl');
+        if (stbl) {
+          const stsd = scanMp4Boxes(view, stbl.start, stbl.end).find(b => b.type === 'stsd');
+          if (stsd && stsd.start + 16 <= stsd.end) {
+            codecRaw = '';
+            for (let i = 0; i < 4; i++) codecRaw += String.fromCharCode(view.getUint8(stsd.start + 12 + i));
+            if (stsd.start + 44 <= stsd.end) {
+              width = view.getUint16(stsd.start + 40);
+              height = view.getUint16(stsd.start + 42);
+            }
+          }
+        }
+      }
+
+      const codec = mapMp4VideoFourcc(codecRaw);
+      videoTracks.push({
+        trackId,
+        codec,
+        codecRaw,
+        width: width && width > 0 && width < 16384 ? width : undefined,
+        height: height && height > 0 && height < 16384 ? height : undefined,
+        browserSupported: isVideoCodecSupportedByBrowser(codec)
+      });
+    } else if (handlerType === 'sbtl' || handlerType === 'text' || handlerType === 'subt') {
+      let langCode = 'und';
+      const mdhd = mdiaChildren.find(b => b.type === 'mdhd');
+      if (mdhd) {
+        const ver = view.getUint8(mdhd.start);
+        const langPos = ver === 0 ? mdhd.start + 20 : mdhd.start + 28;
+        if (langPos + 2 <= mdhd.end) langCode = decodeMp4LanguageCode(view.getUint16(langPos));
+      }
+      const langName = resolveLanguageName(langCode);
+      subtitleTracks.push({
+        id: `embedded_sub_${trackId}`,
+        trackId,
+        streamIndex: subIdx++,
+        label: langCode !== 'und' ? `${langName} (Embedded)` : `Subtitle Track ${subIdx}`,
+        language: langName,
+        languageCode: langCode !== 'und' ? langCode : undefined,
+        codec: 'mov_text / TX3G',
+        textBased: true
+      });
+    }
+  }
+
+  return { videoTracks, audioTracks, subtitleTracks };
+}
+
+function parseMatroskaFullTracks(buffer: ArrayBuffer): {
+  videoTracks: DetectedVideoTrack[];
+  audioTracks: DetectedAudioTrack[];
+  subtitleTracks: DetectedSubtitleTrack[];
+} {
+  const audioTracks = parseMatroskaAudioTracksFromBuffer(buffer).map(t => ({
+    ...t,
+    browserSupported: isAudioCodecSupportedByBrowser(t.codec || 'Audio', 'Matroska (MKV)')
+  }));
+  const videoTracks: DetectedVideoTrack[] = [];
+  const subtitleTracks: DetectedSubtitleTrack[] = [];
+
+  const bytes = new Uint8Array(buffer);
+  let offset = 0;
+  let subStreamIdx = 0;
+
+  while (offset <= bytes.length - 4) {
+    if (bytes[offset] === 0x16 && bytes[offset + 1] === 0x54 && bytes[offset + 2] === 0xae && bytes[offset + 3] === 0x6b) {
+      if (offset >= 3 && bytes[offset - 3] === 0x53 && bytes[offset - 2] === 0xab) {
+        offset++;
+        continue;
+      }
+      const sizeVint = readEbmlVint(bytes, offset + 4);
+      if (!sizeVint) break;
+      const tracksEnd = offset + 4 + sizeVint.length + sizeVint.value;
+      let pos = offset + 4 + sizeVint.length;
+
+      while (pos < tracksEnd && pos < bytes.length) {
+        const trackEntryEl = readEbmlElementId(bytes, pos);
+        if (!trackEntryEl) { pos++; continue; }
+        const entrySize = readEbmlVint(bytes, pos + trackEntryEl.length);
+        if (!entrySize) { pos++; continue; }
+        const entryEnd = pos + trackEntryEl.length + entrySize.length + entrySize.value;
+
+        if (trackEntryEl.id === 0xAE) {
+          let p = pos + trackEntryEl.length + entrySize.length;
+          let trackNumber = 1;
+          let trackType = 0;
+          let trackName = '';
+          let language = 'und';
+          let codecId = '';
+          let width: number | undefined;
+          let height: number | undefined;
+
+          while (p < entryEnd && p < bytes.length) {
+            const childEl = readEbmlElementId(bytes, p);
+            if (!childEl) { p++; continue; }
+            const childSize = readEbmlVint(bytes, p + childEl.length);
+            if (!childSize) { p++; continue; }
+            const valStart = p + childEl.length + childSize.length;
+
+            if (childEl.id === 0xD7 && childSize.value > 0) {
+              trackNumber = bytes[valStart];
+            } else if (childEl.id === 0x83 && childSize.value > 0) {
+              trackType = bytes[valStart];
+            } else if (childEl.id === 0x536E) {
+              trackName = new TextDecoder().decode(bytes.slice(valStart, valStart + childSize.value)).trim();
+            } else if (childEl.id === 0x22B59C || childEl.id === 0x22B59D) {
+              const langStr = new TextDecoder().decode(bytes.slice(valStart, valStart + childSize.value)).trim();
+              if (langStr) language = langStr;
+            } else if (childEl.id === 0x86) {
+              codecId = new TextDecoder().decode(bytes.slice(valStart, valStart + childSize.value)).trim();
+            } else if (childEl.id === 0xE0) {
+              // Video sub-elements (PixelWidth 0xB0, PixelHeight 0xBA)
+              let vp = valStart;
+              const vEnd = valStart + childSize.value;
+              while (vp < vEnd && vp < bytes.length) {
+                const vEl = readEbmlElementId(bytes, vp);
+                if (!vEl) { vp++; continue; }
+                const vSize = readEbmlVint(bytes, vp + vEl.length);
+                if (!vSize) { vp++; continue; }
+                const vValStart = vp + vEl.length + vSize.length;
+                if (vEl.id === 0xB0 && vSize.value <= 4) {
+                  let w = 0;
+                  for (let k = 0; k < vSize.value; k++) w = (w << 8) | bytes[vValStart + k];
+                  width = w;
+                } else if (vEl.id === 0xBA && vSize.value <= 4) {
+                  let h = 0;
+                  for (let k = 0; k < vSize.value; k++) h = (h << 8) | bytes[vValStart + k];
+                  height = h;
+                }
+                vp = vValStart + vSize.value;
+              }
+            }
+            p = valStart + childSize.value;
+          }
+
+          if (trackType === 1) {
+            let readable = codecId.replace(/^V_/, '');
+            if (codecId.includes('AVC')) readable = 'H.264 / AVC';
+            else if (codecId.includes('HEVC') || codecId.includes('MPEGH')) readable = 'H.265 / HEVC';
+            else if (codecId.includes('VP9')) readable = 'VP9';
+            else if (codecId.includes('VP8')) readable = 'VP8';
+            else if (codecId.includes('AV1')) readable = 'AV1';
+            else if (codecId.includes('MPEG2')) readable = 'MPEG-2';
+            else if (codecId.includes('MPEG4/ISO/ASP') || codecId.includes('MPEG4/ISO/SP') || codecId.includes('MS/VFW')) readable = 'MPEG-4 (DivX/Xvid)';
+            else if (codecId.includes('THEORA')) readable = 'Theora';
+            else if (codecId.includes('PRORES')) readable = 'Apple ProRes';
+
+            videoTracks.push({
+              trackId: trackNumber,
+              codec: readable || 'Video',
+              codecRaw: codecId,
+              width,
+              height,
+              browserSupported: isVideoCodecSupportedByBrowser(readable)
+            });
+          } else if (trackType === 17) {
+            // Subtitle track (TrackType === 0x11 = 17)
+            const upperSub = codecId.toUpperCase();
+            const isBitmap = upperSub.includes('PGS') || upperSub.includes('VOBSUB') || upperSub.includes('DVBSUB');
+            const isText = !isBitmap && (
+              upperSub.includes('UTF8') ||
+              upperSub.includes('ASS') ||
+              upperSub.includes('SSA') ||
+              upperSub.includes('WEBVTT') ||
+              upperSub.includes('TEXT') ||
+              upperSub.includes('SUBT') ||
+              upperSub.includes('SRT') ||
+              upperSub.includes('USF')
+            );
+            let readableSub = codecId.replace(/^S_/, '');
+            if (upperSub.includes('UTF8') || upperSub.includes('SUBT')) readableSub = 'SRT / Text';
+            else if (upperSub.includes('ASS')) readableSub = 'ASS';
+            else if (upperSub.includes('SSA')) readableSub = 'SSA';
+            else if (upperSub.includes('WEBVTT')) readableSub = 'WebVTT';
+            else if (upperSub.includes('HDMV/PGS')) readableSub = 'PGS (Bitmap)';
+            else if (upperSub.includes('VOBSUB')) readableSub = 'VobSub (Bitmap)';
+
+            const langName = resolveLanguageName(language);
+            const label = trackName
+              ? (language !== 'und' && !trackName.toLowerCase().includes(langName.toLowerCase())
+                  ? `${langName} — ${trackName} [${readableSub}]`
+                  : `${trackName} [${readableSub}]`)
+              : (language !== 'und' ? `${langName} (${readableSub})` : `Embedded Subtitle ${subStreamIdx + 1} (${readableSub})`);
+
+            subtitleTracks.push({
+              id: `embedded_sub_${trackNumber}`,
+              trackId: trackNumber,
+              streamIndex: subStreamIdx++,
+              label,
+              language: langName,
+              languageCode: language !== 'und' ? language : undefined,
+              codec: readableSub,
+              textBased: isText
+            });
+          }
+          pos = entryEnd;
+        } else {
+          pos = pos + trackEntryEl.length + entrySize.length + entrySize.value;
+        }
+      }
+      break;
+    }
+    offset++;
+  }
+
+  return { videoTracks, audioTracks, subtitleTracks };
+}
+
+async function parseAviVideoCodec(file: File): Promise<DetectedVideoTrack[]> {
+  try {
+    const slice = await file.slice(0, Math.min(file.size, 2 * 1024 * 1024)).arrayBuffer();
+    const view = new DataView(slice);
+    const bytes = new Uint8Array(slice);
+    const tracks: DetectedVideoTrack[] = [];
+
+    // Scan for 'vids' stream header in RIFF AVI
+    for (let i = 12; i < bytes.length - 16; i++) {
+      if (bytes[i] === 0x76 && bytes[i + 1] === 0x69 && bytes[i + 2] === 0x64 && bytes[i + 3] === 0x73) {
+        let handler = '';
+        for (let k = 0; k < 4; k++) {
+          const ch = bytes[i + 4 + k];
+          if (ch >= 32 && ch <= 126) handler += String.fromCharCode(ch);
+        }
+        const upper = handler.toUpperCase();
+        let codec = upper || 'AVI Video';
+        if (upper === 'H264' || upper === 'X264' || upper === 'AVC1') codec = 'H.264 / AVC';
+        else if (upper === 'XVID' || upper === 'DIVX' || upper === 'DX50' || upper === 'FMP4' || upper === 'MP4V') codec = `MPEG-4 (${upper})`;
+        else if (upper === 'MJPG' || upper === 'MJPA') codec = 'MJPEG';
+        else if (upper === 'HEVC' || upper === 'H265') codec = 'H.265 / HEVC';
+        else if (upper === 'WMV3' || upper === 'WVC1') codec = 'WMV / VC-1';
+
+        tracks.push({
+          trackId: 1,
+          codec,
+          codecRaw: handler,
+          browserSupported: isVideoCodecSupportedByBrowser(codec)
+        });
+        break;
+      }
+    }
+    // Check avih for width/height (offset 32+32, 32+36 inside avih)
+    if (tracks.length > 0) {
+      for (let i = 12; i < Math.min(bytes.length - 48, 2048); i++) {
+        if (bytes[i] === 0x61 && bytes[i + 1] === 0x76 && bytes[i + 2] === 0x69 && bytes[i + 3] === 0x68) {
+          const w = view.getUint32(i + 8 + 32, true);
+          const h = view.getUint32(i + 8 + 36, true);
+          if (w > 0 && w < 16384 && h > 0 && h < 16384) {
+            tracks[0].width = w;
+            tracks[0].height = h;
+          }
+          break;
+        }
+      }
+    }
+    return tracks;
+  } catch {
+    return [];
+  }
+}
+
+async function parseFlvContainer(file: File): Promise<{
+  videoTracks: DetectedVideoTrack[];
+  audioTracks: DetectedAudioTrack[];
+}> {
+  const videoTracks: DetectedVideoTrack[] = [];
+  const audioTracks: DetectedAudioTrack[] = [];
+  try {
+    const slice = await file.slice(0, Math.min(file.size, 512 * 1024)).arrayBuffer();
+    const bytes = new Uint8Array(slice);
+    if (bytes.length < 13 || bytes[0] !== 0x46 || bytes[1] !== 0x4C || bytes[2] !== 0x56) {
+      return { videoTracks, audioTracks };
+    }
+    const headerLen = (bytes[5] << 24) | (bytes[6] << 16) | (bytes[7] << 8) | bytes[8];
+    let pos = headerLen + 4; // Skip PreviousTagSize0
+    let foundV = false;
+    let foundA = false;
+
+    while (pos + 15 < bytes.length && (!foundV || !foundA)) {
+      const tagType = bytes[pos];
+      const dataSize = (bytes[pos + 1] << 16) | (bytes[pos + 2] << 8) | bytes[pos + 3];
+      const dataStart = pos + 11;
+
+      if (tagType === 9 && !foundV && dataStart < bytes.length) {
+        const codecId = bytes[dataStart] & 0x0f;
+        const map: Record<number, string> = {
+          2: 'Sorenson H.263 (FLV1)',
+          3: 'Screen Video',
+          4: 'On2 VP6',
+          5: 'On2 VP6 Alpha',
+          7: 'H.264 / AVC',
+          12: 'H.265 / HEVC'
+        };
+        const codec = map[codecId] || `FLV Video (${codecId})`;
+        videoTracks.push({
+          trackId: 1,
+          codec,
+          codecRaw: `flv_${codecId}`,
+          browserSupported: isVideoCodecSupportedByBrowser(codec)
+        });
+        foundV = true;
+      } else if (tagType === 8 && !foundA && dataStart < bytes.length) {
+        const fmt = (bytes[dataStart] >> 4) & 0x0f;
+        const map: Record<number, string> = {
+          0: 'PCM',
+          1: 'ADPCM',
+          2: 'MP3',
+          3: 'PCM (LE)',
+          4: 'Nellymoser 16kHz',
+          6: 'Nellymoser',
+          10: 'AAC',
+          11: 'Speex'
+        };
+        const codec = map[fmt] || `FLV Audio (${fmt})`;
+        audioTracks.push({
+          id: 'embedded_1',
+          trackId: 1,
+          label: `Track 1: Audio (${codec})`,
+          codec,
+          browserSupported: isAudioCodecSupportedByBrowser(codec),
+          isEmbedded: true
+        });
+        foundA = true;
+      }
+
+      if (dataSize <= 0) break;
+      pos = dataStart + dataSize + 4;
+    }
+  } catch {
+    // ignore
+  }
+  return { videoTracks, audioTracks };
+}
+
+/**
+ * Inspects any media file container and codecs (VLC Codec Information parity)
+ * and recommends the fastest compatible client-side playback engine.
+ */
+export async function inspectMediaContainer(file: File): Promise<MediaContainerInfo> {
+  const ext = file.name.split('.').pop()?.toLowerCase() || '';
+  const headSlice = await file.slice(0, Math.min(file.size, 64 * 1024)).arrayBuffer();
+  const headBytes = new Uint8Array(headSlice);
+
+  let container = ext.toUpperCase() || 'Unknown';
+  let containerSupported = false;
+  let videoTracks: DetectedVideoTrack[] = [];
+  let audioTracks: DetectedAudioTrack[] = [];
+  let subtitleTracks: DetectedSubtitleTrack[] = [];
+
+  const isMp4 = ['mp4', 'm4v', 'mov', 'qt', '3gp', '3g2', 'f4v'].includes(ext) || isMp4Signature(headSlice);
+  const isMkv = ['mkv', 'webm', 'mka'].includes(ext) || isEbmlSignature(headSlice);
+  const isAvi = ['avi', 'divx', 'xvid'].includes(ext) || isAviSignature(headSlice);
+  const isMpegTs = ['ts', 'm2ts', 'mts'].includes(ext) || isMpegTsSignature(headSlice);
+  const isFlv = ext === 'flv' || (headBytes.length >= 3 && headBytes[0] === 0x46 && headBytes[1] === 0x4C && headBytes[2] === 0x56);
+  const isAsfWmv = ['wmv', 'asf', 'wma'].includes(ext) || (headBytes.length >= 4 && headBytes[0] === 0x30 && headBytes[1] === 0x26 && headBytes[2] === 0xB2 && headBytes[3] === 0x75);
+  const isMpegPs = ['mpg', 'mpeg', 'mpe', 'm2v', 'vob'].includes(ext) || (headBytes.length >= 4 && headBytes[0] === 0x00 && headBytes[1] === 0x00 && headBytes[2] === 0x01 && (headBytes[3] === 0xBA || headBytes[3] === 0xB3));
+  const isOgg = ['ogg', 'ogv', 'oga', 'opus'].includes(ext) || (headBytes.length >= 4 && headBytes[0] === 0x4F && headBytes[1] === 0x67 && headBytes[2] === 0x67 && headBytes[3] === 0x53);
+
+  if (isMp4) {
+    container = ext === 'mov' || ext === 'qt' ? 'QuickTime (MOV)' : ext === '3gp' ? '3GPP' : 'MP4';
+    containerSupported = true;
+    const moovBuf = await findAndReadMp4Moov(file);
+    if (moovBuf) {
+      const parsed = parseMp4FullTracks(moovBuf);
+      videoTracks = parsed.videoTracks;
+      audioTracks = parsed.audioTracks;
+      subtitleTracks = parsed.subtitleTracks;
+    }
+  } else if (isMkv) {
+    container = ext === 'webm' ? 'WebM' : 'Matroska (MKV)';
+    // Chromium/Edge support MKV natively when codecs are supported; WebM supported everywhere
+    const v = getProbeVideo();
+    containerSupported = ext === 'webm' || !!(v && (v.canPlayType('video/x-matroska') !== '' || v.canPlayType('video/webm') !== ''));
+    const tracksBuf = await findAndReadMatroskaTracks(file);
+    if (tracksBuf) {
+      const parsed = parseMatroskaFullTracks(tracksBuf);
+      videoTracks = parsed.videoTracks;
+      audioTracks = parsed.audioTracks;
+      subtitleTracks = parsed.subtitleTracks;
+    }
+
+    // Fallback heuristic if MKV Tracks atom was beyond scan window, using standard release naming (DDP5.1 / EAC3 / AC3 / DTS / TrueHD / Atmos)
+    if (audioTracks.length === 0) {
+      const upperName = file.name.toUpperCase();
+      if (/\b(DDP\s*5\.1|DDP5\.1|DDP\s*2\.0|DDP|E-?AC-?3|EC-?3|DD\+|ATMOS)\b/.test(upperName)) {
+        audioTracks = [{
+          id: 'embedded_1',
+          trackId: 1,
+          label: 'Track 1: Dolby Digital Plus (E-AC-3)',
+          codec: 'E-AC-3',
+          browserSupported: false,
+          isEmbedded: true
+        }];
+      } else if (/\b(DD\s*5\.1|DD5\.1|AC-?3)\b/.test(upperName)) {
+        audioTracks = [{
+          id: 'embedded_1',
+          trackId: 1,
+          label: 'Track 1: Dolby Digital (AC-3)',
+          codec: 'AC-3',
+          browserSupported: false,
+          isEmbedded: true
+        }];
+      } else if (/\b(DTS-?HD|DTS-?MA|DTS-?X|DTS)\b/.test(upperName)) {
+        audioTracks = [{
+          id: 'embedded_1',
+          trackId: 1,
+          label: 'Track 1: DTS Audio',
+          codec: 'DTS',
+          browserSupported: false,
+          isEmbedded: true
+        }];
+      } else if (/\b(TRUEHD)\b/.test(upperName)) {
+        audioTracks = [{
+          id: 'embedded_1',
+          trackId: 1,
+          label: 'Track 1: Dolby TrueHD',
+          codec: 'TrueHD',
+          browserSupported: false,
+          isEmbedded: true
+        }];
+      }
+    }
+  } else if (isAvi) {
+    container = 'AVI (RIFF)';
+    containerSupported = false;
+    videoTracks = await parseAviVideoCodec(file);
+    audioTracks = (await parseAviAudioTracks(file)).map(t => ({
+      ...t,
+      browserSupported: isAudioCodecSupportedByBrowser(t.codec || 'Audio', 'AVI')
+    }));
+  } else if (isFlv) {
+    container = 'Flash Video (FLV)';
+    containerSupported = false;
+    const parsed = await parseFlvContainer(file);
+    videoTracks = parsed.videoTracks;
+    audioTracks = parsed.audioTracks.map(t => ({
+      ...t,
+      browserSupported: isAudioCodecSupportedByBrowser(t.codec || 'Audio', 'FLV')
+    }));
+  } else if (isMpegTs) {
+    container = ext === 'm2ts' || ext === 'mts' ? 'Blu-ray M2TS' : 'MPEG-TS';
+    containerSupported = false;
+    audioTracks = (await parseMpegTsAudioTracks(file)).map(t => ({
+      ...t,
+      browserSupported: isAudioCodecSupportedByBrowser(t.codec || 'Audio', 'MPEG-TS')
+    }));
+  } else if (isAsfWmv) {
+    container = 'Windows Media (WMV / ASF)';
+    containerSupported = false;
+    videoTracks = [{ trackId: 1, codec: 'WMV / VC-1', browserSupported: false }];
+    audioTracks = [{ id: 'embedded_1', trackId: 1, label: 'Track 1: Windows Media Audio (WMA)', codec: 'WMA', browserSupported: false, isEmbedded: true }];
+  } else if (isMpegPs) {
+    container = ext === 'vob' ? 'DVD Video (VOB)' : 'MPEG-1/2 Program Stream';
+    containerSupported = false;
+    videoTracks = [{ trackId: 1, codec: 'MPEG-2 Video', browserSupported: false }];
+  } else if (isOgg) {
+    container = 'Ogg Media';
+    containerSupported = true;
+  } else if (['rm', 'rmvb', 'mxf', 'nut', 'dv', 'wtv'].includes(ext)) {
+    container = ext.toUpperCase();
+    containerSupported = false;
+  }
+
+  // Decide the optimal client-side playback engine
+  const primaryVideo = videoTracks[0];
+  const primaryAudio = audioTracks[0];
+  const videoOk = !primaryVideo || primaryVideo.browserSupported;
+  const audioOk = !primaryAudio || primaryAudio.browserSupported !== false;
+
+  let recommendedEngine: PlaybackEngineType = 'native';
+  let reason = 'Hardware-accelerated native browser playback';
+
+  if ((isFlv || isMpegTs) && videoOk && audioOk && (!primaryVideo || primaryVideo.codec.includes('H.264') || primaryVideo.codec.includes('HEVC'))) {
+    // mpegts.js plays H.264/HEVC + AAC/MP3 inside FLV and MPEG-TS instantaneously via MSE
+    recommendedEngine = 'mpegts';
+    reason = `${container} stream — instant MSE transmux playback`;
+  } else if (containerSupported && videoOk && !audioOk && primaryAudio) {
+    // Classic VLC case: MKV/MP4 with H.264/VP9/AV1 video + AC-3 / E-AC-3 / DTS / TrueHD audio!
+    // Video plays natively at full hardware speed; FFmpeg decodes ONLY the audio track to AAC!
+    recommendedEngine = 'ffmpeg-audio-bridge';
+    reason = `Audio codec (${primaryAudio.codec}) is unsupported natively — Universal Audio Bridge will decode audio in-browser`;
+  } else if (!containerSupported && videoOk) {
+    // e.g., AVI/MOV/FLV/MKV with H.264 video (stream-copy remux is 50x-200x realtime!)
+    recommendedEngine = 'ffmpeg-remux';
+    reason = audioOk
+      ? `${container} container — instant stream-copy remux to MP4`
+      : `${container} container with ${primaryAudio?.codec || 'unsupported'} audio — fast video copy + AAC audio decode`;
+  } else if (!videoOk || !containerSupported) {
+    recommendedEngine = 'ffmpeg-transcode';
+    reason = `${primaryVideo ? primaryVideo.codec : container} is not natively supported by this browser — Universal Codec Engine (FFmpeg WASM) ready`;
+  }
+
+  return {
+    container,
+    extension: ext,
+    fileSize: file.size,
+    videoTracks,
+    audioTracks,
+    subtitleTracks,
+    containerSupported,
+    recommendedEngine,
+    reason
+  };
 }

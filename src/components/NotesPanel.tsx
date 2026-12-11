@@ -10,11 +10,13 @@ interface NotesPanelProps {
 function parseMarkdown(md: string): string {
   if (!md) return '<p style="color: var(--text-muted); font-style: italic;">No notes taken yet. Start typing above!</p>';
 
-  // Step 1: Escape HTML characters for basic safety
+  // Step 1: Escape all HTML special characters to prevent XSS
   let html = md
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 
   // Step 2: Blockquotes (handle after escape, restoring &gt;)
   html = html.replace(/^&gt;\s+(.*)$/gm, '<blockquote>$1</blockquote>');

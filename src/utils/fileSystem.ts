@@ -1,4 +1,4 @@
-export type FileType = 'video' | 'audio' | 'pdf' | 'markdown' | 'text' | 'image' | 'code' | 'html' | 'subtitle' | 'url' | 'archive' | 'document' | 'unknown';
+export type FileType = 'video' | 'audio' | 'pdf' | 'markdown' | 'text' | 'image' | 'code' | 'html' | 'subtitle' | 'url' | 'archive' | 'document' | 'playlist' | 'stream' | 'unknown';
 
 export interface SubtitleTrack {
   label: string;
@@ -27,6 +27,7 @@ export interface CourseFile {
   size: number;
   subtitles?: SubtitleTrack[];
   audioTracks?: AudioTrack[];
+  streamUrl?: string;
 }
 
 export interface CourseFolder {
@@ -46,11 +47,17 @@ export interface CourseData {
 export function getFileType(fileName: string): FileType {
   const ext = fileName.split('.').pop()?.toLowerCase() || '';
   
-  if (ext === 'vtt' || ext === 'srt') {
+  if (['vtt', 'srt', 'ass', 'ssa', 'sbv', 'sub', 'lrc'].includes(ext)) {
     return 'subtitle';
   }
   if (ext === 'url') {
     return 'url';
+  }
+  if (ext === 'strm') {
+    return 'stream';
+  }
+  if (ext === 'm3u' || ext === 'm3u8' || ext === 'mpd') {
+    return 'playlist';
   }
   if (['zip', 'rar', '7z', 'tar', 'gz', 'tgz', 'bz2', 'xz', 'jar'].includes(ext)) {
     return 'archive';
@@ -58,10 +65,17 @@ export function getFileType(fileName: string): FileType {
   if (['docx', 'doc', 'dotx', 'odt', 'rtf', 'pptx', 'ppt', 'ppsx', 'odp', 'xlsx', 'xls', 'csv', 'tsv', 'ods'].includes(ext)) {
     return 'document';
   }
-  if (['mp4', 'webm', 'ogg', 'mkv', 'mov', 'm4v', 'avi', 'ts', 'm2ts', '3gp', 'flv', 'wmv'].includes(ext)) {
+  if ([
+    'mp4', 'm4v', 'webm', 'ogg', 'ogv', 'mkv', 'mov', 'qt', 'avi', 'divx', 'xvid',
+    'ts', 'm2ts', 'mts', 'mpg', 'mpeg', 'mpe', 'm2v', 'vob', '3gp', '3g2',
+    'flv', 'f4v', 'wmv', 'asf', 'rm', 'rmvb', 'mxf', 'nut', 'dv', 'wtv'
+  ].includes(ext)) {
     return 'video';
   }
-  if (['mp3', 'wav', 'aac', 'flac', 'm4a'].includes(ext)) {
+  if ([
+    'mp3', 'wav', 'aac', 'flac', 'm4a', 'm4b', 'oga', 'opus', 'wma',
+    'ac3', 'eac3', 'dts', 'alac', 'aiff', 'aif', 'ape', 'wv', 'amr', 'mka', 'caf', 'mp2', 'spx'
+  ].includes(ext)) {
     return 'audio';
   }
   if (ext === 'pdf') {
@@ -131,19 +145,25 @@ export function matchSubtitles(folder: CourseFolder) {
       
       if (parts.length > 2) {
         const potentialLang = parts[parts.length - 2].toLowerCase();
-        if (potentialLang.length === 2) {
+        if (potentialLang.length === 2 || potentialLang.length === 3) {
           lang = potentialLang;
           const langMap: Record<string, string> = {
-            en: 'English',
-            es: 'Spanish',
-            fr: 'French',
-            de: 'German',
-            zh: 'Chinese',
-            ja: 'Japanese',
-            ko: 'Korean',
-            pt: 'Portuguese',
-            it: 'Italian',
-            ru: 'Russian'
+            en: 'English', eng: 'English',
+            es: 'Spanish', spa: 'Spanish',
+            fr: 'French', fra: 'French', fre: 'French',
+            de: 'German', deu: 'German', ger: 'German',
+            zh: 'Chinese', zho: 'Chinese', chi: 'Chinese',
+            ja: 'Japanese', jpn: 'Japanese',
+            ko: 'Korean', kor: 'Korean',
+            pt: 'Portuguese', por: 'Portuguese',
+            it: 'Italian', ita: 'Italian',
+            ru: 'Russian', rus: 'Russian',
+            ml: 'Malayalam', mal: 'Malayalam',
+            ta: 'Tamil', tam: 'Tamil',
+            te: 'Telugu', tel: 'Telugu',
+            kn: 'Kannada', kan: 'Kannada',
+            hi: 'Hindi', hin: 'Hindi',
+            ar: 'Arabic', ara: 'Arabic'
           };
           label = langMap[lang] || lang.toUpperCase();
         }
@@ -177,8 +197,12 @@ export function matchAudioTracks(folder: CourseFolder) {
     pt: 'Portuguese',
     it: 'Italian',
     ru: 'Russian',
-    hi: 'Hindi',
-    ar: 'Arabic',
+    hi: 'Hindi', hin: 'Hindi',
+    ml: 'Malayalam', mal: 'Malayalam',
+    ta: 'Tamil', tam: 'Tamil',
+    te: 'Telugu', tel: 'Telugu',
+    kn: 'Kannada', kan: 'Kannada',
+    ar: 'Arabic', ara: 'Arabic',
     bn: 'Bengali',
     nl: 'Dutch',
     tr: 'Turkish'
@@ -295,7 +319,8 @@ export async function parseDirectory(
  */
 export function parseFileList(files: FileList | File[]): CourseData {
   const fileArray = Array.from(files).filter(file => {
-    const parts = file.webkitRelativePath.split('/');
+    const rawPath = file.webkitRelativePath || file.name;
+    const parts = rawPath.split('/');
     // Skip hidden files/directories
     return !parts.some(part => part.startsWith('.') || part === 'node_modules' || part === 'Thumbs.db');
   });
@@ -304,9 +329,12 @@ export function parseFileList(files: FileList | File[]): CourseData {
     throw new Error('No files found in the directory.');
   }
 
-  // Find the root folder name
-  const firstPath = fileArray[0].webkitRelativePath;
-  const rootDirName = firstPath.split('/')[0] || 'Local Course';
+  // Find the root folder name (for single-file selection, webkitRelativePath is empty)
+  const firstRelPath = fileArray[0].webkitRelativePath;
+  const hasDirectoryPrefix = Boolean(firstRelPath && firstRelPath.includes('/'));
+  const rootDirName = hasDirectoryPrefix
+    ? firstRelPath.split('/')[0]
+    : (fileArray.length === 1 ? fileArray[0].name.replace(/\.[^/.]+$/, '') : 'Local Media');
 
   const rootFolder: CourseFolder = {
     name: rootDirName,
@@ -317,31 +345,32 @@ export function parseFileList(files: FileList | File[]): CourseData {
 
   // Build tree structure
   fileArray.forEach(file => {
-    const relPath = file.webkitRelativePath;
+    const relPath = file.webkitRelativePath || file.name;
     const parts = relPath.split('/');
-    // parts[0] is root directory name
     
     let currentFolder = rootFolder;
     
-    // Trailing parts
-    for (let i = 1; i < parts.length - 1; i++) {
-      const folderName = parts[i];
-      const folderPath = parts.slice(0, i + 1).join('/');
-      
-      let nextFolder = currentFolder.subfolders.find(f => f.name === folderName);
-      if (!nextFolder) {
-        nextFolder = {
-          name: folderName,
-          path: folderPath,
-          files: [],
-          subfolders: []
-        };
-        currentFolder.subfolders.push(nextFolder);
+    // Trailing folder parts (only when paths include rootDir/subDir/file)
+    if (hasDirectoryPrefix && parts.length > 2) {
+      for (let i = 1; i < parts.length - 1; i++) {
+        const folderName = parts[i];
+        const folderPath = parts.slice(0, i + 1).join('/');
+        
+        let nextFolder = currentFolder.subfolders.find(f => f.name === folderName);
+        if (!nextFolder) {
+          nextFolder = {
+            name: folderName,
+            path: folderPath,
+            files: [],
+            subfolders: []
+          };
+          currentFolder.subfolders.push(nextFolder);
+        }
+        currentFolder = nextFolder;
       }
-      currentFolder = nextFolder;
     }
 
-    const fileName = parts[parts.length - 1];
+    const fileName = parts[parts.length - 1] || file.name;
     const fileType = getFileType(fileName);
     
     currentFolder.files.push({
@@ -369,7 +398,7 @@ export function parseFileList(files: FileList | File[]): CourseData {
   const collectLessons = (f: CourseFolder) => {
     f.files.forEach(file => {
       // Only include playable/viewable files in general course list
-      if (['video', 'audio', 'pdf', 'markdown', 'text', 'code', 'html', 'subtitle', 'url', 'archive', 'document'].includes(file.type)) {
+      if (['video', 'audio', 'pdf', 'markdown', 'text', 'code', 'html', 'subtitle', 'url', 'archive', 'document', 'stream', 'playlist'].includes(file.type)) {
         flatLessons.push(file);
       }
     });

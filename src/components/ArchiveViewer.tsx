@@ -696,13 +696,7 @@ export const ArchiveViewer: React.FC<ArchiveViewerProps> = ({
           </button>
         </div>
       ) : (
-        <div style={{
-          flex: 1,
-          display: 'grid',
-          gridTemplateColumns: '280px 1fr',
-          gap: '16px',
-          minHeight: '0'
-        }}>
+        <div className="viewer-split-archive">
           {/* Left Column: Explorer Tree / List */}
           <div style={{
             background: 'var(--bg-card)',
@@ -993,7 +987,7 @@ export const ArchiveViewer: React.FC<ArchiveViewerProps> = ({
                       <iframe
                         src={innerFileState.contentUrl}
                         title={selectedEntry.name}
-                        sandbox="allow-scripts allow-same-origin"
+                        sandbox="allow-scripts allow-forms"
                         style={{
                           width: '100%',
                           height: '100%',

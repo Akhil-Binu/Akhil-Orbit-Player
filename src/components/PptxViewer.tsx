@@ -716,15 +716,9 @@ export const PptxViewer: React.FC<PptxViewerProps> = ({
           </button>
         </div>
       ) : (
-        <div style={{
-          flex: 1,
-          display: 'grid',
-          gridTemplateColumns: '220px 1fr',
-          gap: '16px',
-          minHeight: '0'
-        }}>
+        <div className="viewer-split-pptx">
           {/* Left Thumbnail Strip */}
-          <div style={{
+          <div className="viewer-thumb-rail-pptx" style={{
             background: 'var(--bg-card)',
             border: '1px solid var(--border-color)',
             borderRadius: '16px',

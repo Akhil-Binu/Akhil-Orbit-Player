@@ -1,0 +1,35 @@
+name: CI - Build & Test
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build & Verify
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+
+      - name: Install Dependencies
+        run: npm ci
+
+      - name: TypeScript & Vite Build Check
+        run: npm run build
+
+      - name: Verify Course Outline Generator
+        run: node generate_mock_course.cjs
+
+      - name: Verify Encrypted Orbit Course Generator
+        run: node generate_mock_orbit_course.cjs

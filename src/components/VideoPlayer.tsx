@@ -2,9 +2,37 @@ import React, { useRef, useState, useEffect, useMemo, useCallback } from 'react'
 import { 
   Play, Pause, Volume2, VolumeX, Maximize, Minimize, 
   Settings, Bookmark, RotateCcw, ChevronRight, ChevronDown,
-  Headphones, Check, Upload, CheckCircle2 
+  Headphones, Check, Upload, CheckCircle2, Cpu, Info, X, RefreshCw, AlertTriangle, Radio, Sliders,
+  Cast, PictureInPicture2, MonitorUp, Tv
 } from 'lucide-react';
-import { extractMp4AudioTrack, detectEmbeddedAudioTracks, srtToVtt } from '../utils/mediaMetadata';
+import Hls from 'hls.js';
+import * as dashjs from 'dashjs';
+import mpegts from 'mpegts.js';
+import { detectStreamProtocol } from '../utils/streamUtils';
+import {
+  promptWirelessCast,
+  toggleVideoPiP,
+  openSecondScreenCastWindow
+} from '../utils/screencast';
+import {
+  extractMp4AudioTrack,
+  inspectMediaContainer,
+  convertSubtitleToVtt,
+  type MediaContainerInfo,
+  type DetectedSubtitleTrack,
+  type PlaybackEngineType
+} from '../utils/mediaMetadata';
+import {
+  extractUniversalAudioTrack,
+  extractUniversalSubtitleTrack,
+  remuxOrTranscodeVideo,
+  cancelActiveCodecJob,
+  StreamingAudioBridge,
+  isStreamingAudioBridgeSupported,
+  type CodecJobProgress,
+  type RemuxTranscodeMode,
+  type StreamingAudioStatus
+} from '../utils/codecEngine';
 
 export interface SubtitleTrackUrl {
   label: string;
@@ -95,6 +123,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
   // YouTube-Style Hover Preview & Scrubber Refs & State
   const previewVideoRef = useRef<HTMLVideoElement>(null);
+  const previewCanvasRef = useRef<HTMLCanvasElement>(null);
   const progressBarRef = useRef<HTMLDivElement>(null);
   const [isHoveringTimeline, setIsHoveringTimeline] = useState(false);
   const [isScrubbing, setIsScrubbing] = useState(false);
@@ -102,8 +131,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const [hoverTime, setHoverTime] = useState(0);
   const [hoverX, setHoverX] = useState(0);
   const [isPreviewLoading, setIsPreviewLoading] = useState(false);
+  const [hasRenderedFrame, setHasRenderedFrame] = useState(false);
   const isPreviewSeekingRef = useRef(false);
   const pendingPreviewTimeRef = useRef<number | null>(null);
+  const seekWatchdogTimerRef = useRef<any>(null);
+  const loadingIndicatorTimerRef = useRef<any>(null);
+  const seekDebounceTimerRef = useRef<any>(null);
+  const lastRequestedTimeRef = useRef<number>(-1);
+  const frameCacheRef = useRef<Map<number, ImageData>>(new Map());
 
   const wasPlayingBeforeScrubRef = useRef(false);
   const dragStartYRef = useRef(0);
@@ -139,44 +174,591 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const [isExtractingAudio, setIsExtractingAudio] = useState(false);
   const [extractedBlobUrls, setExtractedBlobUrls] = useState<Record<string, string>>({});
 
-  // Assemble complete subtitles list (prop tracks + custom loaded tracks)
+  // Universal VLC-Grade Codec Engine States
+  const [mediaInfo, setMediaInfo] = useState<MediaContainerInfo | null>(null);
+  const [activeEngine, setActiveEngine] = useState<PlaybackEngineType>('native');
+  const [transcodedVideoUrl, setTranscodedVideoUrl] = useState<string | null>(null);
+  const [codecJobProgress, setCodecJobProgress] = useState<CodecJobProgress | null>(null);
+  const [audioBridgeProgress, setAudioBridgeProgress] = useState<CodecJobProgress | null>(null);
+  const [streamingAudioStatus, setStreamingAudioStatus] = useState<StreamingAudioStatus | null>(null);
+  const [streamingAudioTrackKey, setStreamingAudioTrackKey] = useState<string | null>(null);
+  const [streamingAudioUrl, setStreamingAudioUrl] = useState<string | null>(null);
+  const [codecError, setCodecError] = useState<string | null>(null);
+  const [showCodecInfoModal, setShowCodecInfoModal] = useState(false);
+  const [embeddedSubtitles, setEmbeddedSubtitles] = useState<DetectedSubtitleTrack[]>([]);
+  const [isExtractingSubtitle, setIsExtractingSubtitle] = useState(false);
+  const mpegtsPlayerRef = useRef<mpegts.Player | null>(null);
+  const hlsRef = useRef<Hls | null>(null);
+  const dashPlayerRef = useRef<dashjs.MediaPlayerClass | null>(null);
+  const streamingAudioBridgeRef = useRef<StreamingAudioBridge | null>(null);
+  const lastAudioBridgeParamsRef = useRef<{ file: File; streamIndex: number; codecHint?: string; trackKey: string } | null>(null);
+  const activeLessonSessionRef = useRef<number>(0);
+  const hasAttemptedFallbackRef = useRef<boolean>(false);
+
+  // Network Streaming States (HLS / MPEG-DASH / Live IPTV / Adaptive Bitrate)
+  const [qualityLevels, setQualityLevels] = useState<Array<{ index: number; label: string; height?: number; bitrate?: number }>>([]);
+  const [selectedQualityIndex, setSelectedQualityIndex] = useState<number>(-1); // -1 = Auto
+  const [currentAutoQualityLabel, setCurrentAutoQualityLabel] = useState<string>('');
+  const [showQualityMenu, setShowQualityMenu] = useState<boolean>(false);
+  const [isLiveStream, setIsLiveStream] = useState<boolean>(false);
+  const [bufferedPercent, setBufferedPercent] = useState<number>(0);
+  const [streamAudioTracks, setStreamAudioTracks] = useState<AudioTrackOption[]>([]);
+  const isRemoteStream = /^https?:\/\//i.test(videoSrc || '');
+
+  // Screencasting / Wireless Cast / Second Screen / PiP States
+  const [showCastMenu, setShowCastMenu] = useState<boolean>(false);
+  const [isInPiP, setIsInPiP] = useState<boolean>(false);
+  const [isSecondScreenOpen, setIsSecondScreenOpen] = useState<boolean>(false);
+  const secondScreenWinRef = useRef<Window | null>(null);
+
+  // Stable refs for live audio properties so callbacks never trigger effect restarts
+  const volumeRef = useRef(volume);
+  const isMutedRef = useRef(isMuted);
+  const audioSyncOffsetRef = useRef(audioSyncOffset);
+  useEffect(() => { volumeRef.current = volume; }, [volume]);
+  useEffect(() => { isMutedRef.current = isMuted; }, [isMuted]);
+  useEffect(() => { audioSyncOffsetRef.current = audioSyncOffset; }, [audioSyncOffset]);
+
+  const effectiveVideoSrc = transcodedVideoUrl || videoSrc;
+
+  // Assemble complete subtitles list (prop tracks + custom/extracted tracks)
   const allSubtitles: SubtitleTrackUrl[] = useMemo(() => {
     return [...(subtitles || []), ...customSubtitles];
   }, [subtitles, customSubtitles]);
 
   const resumeKey = `resume_${courseId}_${lessonPath}`;
 
-  // Independent scanner fallback on fileObj
-  useEffect(() => {
-    let isCancelled = false;
-    if (fileObj) {
-      setIsScanningTracks(true);
-      detectEmbeddedAudioTracks(fileObj)
-        .then(tracks => {
-          if (!isCancelled && tracks.length > 0) {
-            const mapped: AudioTrackOption[] = tracks.map((et, idx) => ({
-              id: et.id,
-              label: et.label,
-              language: et.language,
-              languageCode: et.languageCode,
-              codec: et.codec,
-              isEmbedded: true,
-              embeddedIndex: idx,
-              trackId: et.trackId
-            }));
-            setDetectedTracks(mapped);
+  // Snap target time past tiny (~21ms) AAC encoder priming offset in MSE buffered ranges
+  const snapAudioTimeToBuffered = useCallback((audioEl: HTMLAudioElement, targetTime: number): number => {
+    try {
+      const b = audioEl.buffered;
+      for (let i = 0; i < b.length; i++) {
+        const start = b.start(i);
+        const end = b.end(i);
+        if (targetTime >= start && targetTime <= end) {
+          return targetTime;
+        }
+        // If targetTime is just slightly before the start of a buffered range (e.g. 0.000 vs 0.021 AAC priming)
+        if (targetTime < start && start - targetTime <= 0.25) {
+          return start + 0.005;
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return targetTime;
+  }, []);
+
+  // Helper to cleanly tear down real-time StreamingAudioBridge
+  const destroyStreamingAudioBridge = useCallback(() => {
+    if (streamingAudioBridgeRef.current) {
+      try {
+        streamingAudioBridgeRef.current.destroy();
+      } catch {
+        // ignore
+      }
+      streamingAudioBridgeRef.current = null;
+    }
+    setStreamingAudioStatus(null);
+    setStreamingAudioUrl(null);
+    setStreamingAudioTrackKey(null);
+  }, []);
+
+  // Helper to cleanly tear down mpegts.js, hls.js, and dash.js instances
+  const destroyMpegtsPlayer = useCallback(() => {
+    if (mpegtsPlayerRef.current) {
+      try {
+        mpegtsPlayerRef.current.pause();
+        mpegtsPlayerRef.current.unload();
+        mpegtsPlayerRef.current.detachMediaElement();
+        mpegtsPlayerRef.current.destroy();
+      } catch {
+        // ignore
+      }
+      mpegtsPlayerRef.current = null;
+    }
+    if (hlsRef.current) {
+      try {
+        hlsRef.current.destroy();
+      } catch {
+        // ignore
+      }
+      hlsRef.current = null;
+    }
+    if (dashPlayerRef.current) {
+      try {
+        dashPlayerRef.current.reset();
+      } catch {
+        // ignore
+      }
+      dashPlayerRef.current = null;
+    }
+  }, []);
+
+  // Launch Universal FFmpeg Remux / Transcode pipeline
+  const runUniversalVideoConversion = useCallback(async (
+    targetFile: File,
+    mode: RemuxTranscodeMode,
+    sessionId: number
+  ) => {
+    // Always terminate any active streaming audio worker FIRST so two FFmpeg WASM instances never compete for RAM
+    destroyStreamingAudioBridge();
+    destroyMpegtsPlayer();
+    setCodecError(null);
+    setActiveEngine(mode === 'full-transcode' ? 'ffmpeg-transcode' : 'ffmpeg-remux');
+
+    try {
+      const result = await remuxOrTranscodeVideo(targetFile, mode, (prog) => {
+        if (sessionId !== activeLessonSessionRef.current) return;
+        setCodecJobProgress(prog);
+      });
+
+      if (sessionId !== activeLessonSessionRef.current) {
+        URL.revokeObjectURL(result.url);
+        return;
+      }
+
+      setTranscodedVideoUrl(prev => {
+        if (prev) URL.revokeObjectURL(prev);
+        return result.url;
+      });
+      setActiveEngine(result.appliedMode === 'full-transcode' ? 'ffmpeg-transcode' : 'ffmpeg-remux');
+      setCodecJobProgress(null);
+      setResumeNotice(
+        result.appliedMode === 'remux-copy'
+          ? 'Universal Engine: Lossless Remux Ready'
+          : result.appliedMode === 'remux-audio-aac'
+            ? 'Universal Engine: Video Copy + AAC Audio Ready'
+            : 'Universal Engine: H.264 + AAC Transcode Ready'
+      );
+      setTimeout(() => setResumeNotice(''), 4000);
+    } catch (err: any) {
+      if (sessionId !== activeLessonSessionRef.current) return;
+      console.error('[VideoPlayer] Universal codec conversion failed:', err);
+      setCodecJobProgress(null);
+      setCodecError(err?.message || 'Universal Codec Engine encountered an error decoding this file.');
+    }
+  }, [destroyMpegtsPlayer, destroyStreamingAudioBridge]);
+
+  // Launch Universal Audio Bridge (native hardware video + FFmpeg-decoded AAC audio for E-AC-3 / DDP 5.1 / AC-3 / DTS / TrueHD / WMA)
+  const runUniversalAudioBridge = useCallback(async (
+    targetFile: File,
+    streamIndex: number,
+    codecHint: string | undefined,
+    sessionId: number,
+    trackKey: string = 'default'
+  ) => {
+    lastAudioBridgeParamsRef.current = { file: targetFile, streamIndex, codecHint, trackKey };
+    destroyStreamingAudioBridge();
+
+    // Use Real-Time Chunked MSE StreamingAudioBridge whenever MSE is supported!
+    // Starts E-AC-3 (DDP 5.1) / AC-3 / DTS / TrueHD audio in < 1 second instead of waiting for full-file decode!
+    const currentVideoDuration = videoRef.current?.duration || 0;
+    const useStreaming = isStreamingAudioBridgeSupported();
+
+    if (useStreaming) {
+      setActiveEngine('ffmpeg-audio-bridge');
+      setAudioBridgeProgress(null);
+
+      const bridge = new StreamingAudioBridge({
+        file: targetFile,
+        audioStreamIndex: streamIndex,
+        codecLabel: codecHint || 'E-AC-3',
+        initialTimeSec: videoRef.current?.currentTime || 0,
+        totalDurationSec: Number.isFinite(currentVideoDuration) && currentVideoDuration > 0 ? currentVideoDuration : 0,
+        onStatus: (status) => {
+          if (sessionId !== activeLessonSessionRef.current) return;
+          setStreamingAudioStatus(status);
+        },
+        onChunkReady: (chunkStart, chunkEnd) => {
+          if (sessionId !== activeLessonSessionRef.current) return;
+          const v = videoRef.current;
+          const a = audioRef.current;
+          if (!v || !a) return;
+          const rawTarget = Math.max(0, v.currentTime + audioSyncOffsetRef.current);
+          if (rawTarget >= chunkStart - 0.5 && rawTarget <= chunkEnd + 0.5) {
+            v.muted = true;
+            a.playbackRate = v.playbackRate;
+            a.volume = isMutedRef.current ? 0 : volumeRef.current;
+            a.muted = isMutedRef.current;
+            const snappedT = snapAudioTimeToBuffered(a, rawTarget);
+            if (Math.abs(a.currentTime - snappedT) > 0.35 || a.paused) {
+              try {
+                a.currentTime = snappedT;
+              } catch {
+                // ignore
+              }
+            }
+            if (!v.paused && a.paused) {
+              a.play().catch(e => console.log('Streaming audio resume err:', e));
+            }
           }
-        })
-        .catch(err => console.warn('[VideoPlayer] Fallback track detection err:', err))
-        .finally(() => {
-          if (!isCancelled) setIsScanningTracks(false);
-        });
-    } else {
+        }
+      });
+
+      streamingAudioBridgeRef.current = bridge;
+      const mseUrl = bridge.start();
+      // IMPORTANT: Store MSE URL in dedicated state so <audio> attaches it ONCE (never double-attach MediaSource!)
+      setStreamingAudioTrackKey(trackKey);
+      setStreamingAudioUrl(mseUrl);
+
+      if (videoRef.current) {
+        videoRef.current.muted = true;
+      }
+
+      setResumeNotice(`Live Audio Bridge: ${codecHint || 'Surround'} → AAC`);
+      setTimeout(() => setResumeNotice(''), 3500);
+      return;
+    }
+
+    // Small / short file fast one-shot path
+    setAudioBridgeProgress({
+      stage: 'loading-core',
+      progress: 5,
+      message: `Decoding ${codecHint || 'unsupported'} audio track...`
+    });
+    try {
+      const url = await extractUniversalAudioTrack(targetFile, streamIndex, codecHint, (prog) => {
+        if (sessionId !== activeLessonSessionRef.current) return;
+        setAudioBridgeProgress(prog);
+      });
+
+      if (sessionId !== activeLessonSessionRef.current) {
+        URL.revokeObjectURL(url);
+        return;
+      }
+
+      setExtractedBlobUrls(prev => ({ ...prev, [trackKey]: url }));
+      setActiveEngine('ffmpeg-audio-bridge');
+      setAudioBridgeProgress(null);
+
+      if (videoRef.current) {
+        videoRef.current.muted = true;
+      }
+      setResumeNotice(`Audio Bridge Active (${codecHint || 'Decoded'} → AAC)`);
+      setTimeout(() => setResumeNotice(''), 3500);
+    } catch (err) {
+      if (sessionId !== activeLessonSessionRef.current) return;
+      console.warn('[VideoPlayer] Universal Audio Bridge failed:', err);
+      setAudioBridgeProgress(null);
+    }
+  }, [destroyStreamingAudioBridge, snapAudioTimeToBuffered]);
+
+  // Full container & codec inspection + automatic VLC-grade engine routing on fileObj change
+  useEffect(() => {
+    const sessionId = ++activeLessonSessionRef.current;
+    hasAttemptedFallbackRef.current = false;
+    destroyMpegtsPlayer();
+    destroyStreamingAudioBridge();
+    cancelActiveCodecJob();
+
+    setMediaInfo(null);
+    setActiveEngine('native');
+    setCodecJobProgress(null);
+    setAudioBridgeProgress(null);
+    setCodecError(null);
+    setEmbeddedSubtitles([]);
+    setTranscodedVideoUrl(prev => {
+      if (prev) URL.revokeObjectURL(prev);
+      return null;
+    });
+
+    setQualityLevels([]);
+    setSelectedQualityIndex(-1);
+    setCurrentAutoQualityLabel('');
+    setShowQualityMenu(false);
+    setIsLiveStream(false);
+    setBufferedPercent(0);
+    setStreamAudioTracks([]);
+
+    // Network Stream Mode (HLS .m3u8, MPEG-DASH .mpd, HTTP-FLV, HTTP-TS, Direct HTTP/HTTPS)
+    if (!fileObj && /^https?:\/\//i.test(videoSrc || '')) {
       setDetectedTracks([]);
       setIsScanningTracks(false);
+
+      const protocol = detectStreamProtocol(videoSrc);
+      const videoEl = videoRef.current;
+      if (!videoEl) return;
+
+      if (protocol === 'hls') {
+        if (Hls.isSupported()) {
+          setActiveEngine('hls');
+          let recoveredNetwork = false;
+          let recoveredMedia = false;
+
+          const hls = new Hls({
+            enableWorker: true,
+            lowLatencyMode: true,
+            backBufferLength: 90
+          });
+          hlsRef.current = hls;
+          hls.loadSource(videoSrc);
+          hls.attachMedia(videoEl);
+
+          hls.on(Hls.Events.MANIFEST_PARSED, (_evt, data) => {
+            if (sessionId !== activeLessonSessionRef.current) return;
+            const levels = (data.levels || []).map((lvl, idx) => {
+              const kbps = lvl.bitrate ? `${Math.round(lvl.bitrate / 1000)} kbps` : '';
+              const res = lvl.height ? `${lvl.height}p` : `Level ${idx + 1}`;
+              return {
+                index: idx,
+                label: kbps ? `${res} (${kbps})` : res,
+                height: lvl.height,
+                bitrate: lvl.bitrate
+              };
+            });
+            // Deduplicate and sort descending by resolution/bitrate
+            levels.sort((a, b) => (b.height || 0) - (a.height || 0) || (b.bitrate || 0) - (a.bitrate || 0));
+            setQualityLevels(levels);
+            videoEl.play().then(() => setIsPlaying(true)).catch(() => {});
+          });
+
+          hls.on(Hls.Events.LEVEL_LOADED, (_evt, data) => {
+            if (sessionId !== activeLessonSessionRef.current) return;
+            if (data?.details) {
+              setIsLiveStream(Boolean(data.details.live));
+            }
+          });
+
+          hls.on(Hls.Events.LEVEL_SWITCHED, (_evt, data) => {
+            if (sessionId !== activeLessonSessionRef.current) return;
+            const lvl = hls.levels?.[data.level];
+            if (lvl?.height) {
+              setCurrentAutoQualityLabel(`${lvl.height}p`);
+            }
+          });
+
+          hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, (_evt, data) => {
+            if (sessionId !== activeLessonSessionRef.current) return;
+            const tracks: AudioTrackOption[] = (data.audioTracks || []).map((t, idx) => ({
+              id: `hls_audio_${idx}`,
+              label: t.name || t.lang || `Audio ${idx + 1}`,
+              language: t.lang || undefined,
+              internalIndex: idx,
+              isInternal: true
+            }));
+            setStreamAudioTracks(tracks);
+          });
+
+          hls.on(Hls.Events.ERROR, (_evt, data) => {
+            if (sessionId !== activeLessonSessionRef.current) return;
+            if (!data.fatal) return;
+            if (data.type === Hls.ErrorTypes.NETWORK_ERROR && !recoveredNetwork) {
+              recoveredNetwork = true;
+              hls.startLoad();
+            } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !recoveredMedia) {
+              recoveredMedia = true;
+              hls.recoverMediaError();
+            } else {
+              setCodecError(
+                data.details === 'manifestLoadError'
+                  ? 'Unable to load HLS stream (.m3u8). The remote server may be offline or blocking browser CORS requests.'
+                  : `HLS stream playback error: ${data.details || data.type}`
+              );
+            }
+          });
+        } else if (videoEl.canPlayType('application/vnd.apple.mpegurl')) {
+          setActiveEngine('native');
+          videoEl.src = videoSrc;
+          videoEl.play().then(() => setIsPlaying(true)).catch(() => {});
+        } else {
+          setCodecError('HLS playback is not supported in this browser.');
+        }
+      } else if (protocol === 'dash') {
+        setActiveEngine('dash');
+        try {
+          const player = dashjs.MediaPlayer().create();
+          dashPlayerRef.current = player;
+          player.initialize(videoEl, videoSrc, true);
+
+          player.on(dashjs.MediaPlayer.events.STREAM_INITIALIZED, () => {
+            if (sessionId !== activeLessonSessionRef.current) return;
+            setIsLiveStream(Boolean(player.isDynamic()));
+            const reps = player.getRepresentationsByType('video') || [];
+            const levels = reps.map((rep: any, idx: number) => {
+              const kbps = rep.bandwidth ? `${Math.round(rep.bandwidth / 1000)} kbps` : '';
+              const res = rep.height ? `${rep.height}p` : `Level ${idx + 1}`;
+              return {
+                index: idx,
+                label: kbps ? `${res} (${kbps})` : res,
+                height: rep.height,
+                bitrate: rep.bandwidth
+              };
+            });
+            levels.sort((a, b) => (b.height || 0) - (a.height || 0) || (b.bitrate || 0) - (a.bitrate || 0));
+            setQualityLevels(levels);
+
+            const dashAudios = player.getTracksFor('audio') || [];
+            const mappedAudio: AudioTrackOption[] = dashAudios.map((t: any, idx: number) => ({
+              id: `dash_audio_${idx}`,
+              label: t.labels?.[0]?.text || t.lang || `Audio Track ${idx + 1}`,
+              language: t.lang || undefined,
+              internalIndex: idx,
+              isInternal: true
+            }));
+            setStreamAudioTracks(mappedAudio);
+          });
+
+          player.on(dashjs.MediaPlayer.events.QUALITY_CHANGE_RENDERED, (e: any) => {
+            if (sessionId !== activeLessonSessionRef.current) return;
+            if (e?.mediaType === 'video' && e?.newRepresentation?.height) {
+              setCurrentAutoQualityLabel(`${e.newRepresentation.height}p`);
+            }
+          });
+
+          player.on(dashjs.MediaPlayer.events.ERROR, (e: any) => {
+            if (sessionId !== activeLessonSessionRef.current) return;
+            console.warn('[VideoPlayer] dash.js error:', e);
+            setCodecError(
+              'Unable to load MPEG-DASH (.mpd) stream. Check that the stream URL is reachable and allows CORS.'
+            );
+          });
+        } catch (err: any) {
+          setCodecError(err?.message || 'Failed to initialize MPEG-DASH stream engine.');
+        }
+      } else if ((protocol === 'flv' || protocol === 'mpegts') && mpegts.isSupported()) {
+        setActiveEngine('mpegts');
+        try {
+          const player = mpegts.createPlayer(
+            {
+              type: protocol === 'flv' ? 'flv' : 'mpegts',
+              url: videoSrc,
+              isLive: true
+            },
+            {
+              enableWorker: false,
+              enableStashBuffer: true
+            }
+          );
+          mpegtsPlayerRef.current = player;
+          player.attachMediaElement(videoEl);
+          player.on(mpegts.Events.ERROR, (_errType, errDetail) => {
+            if (sessionId !== activeLessonSessionRef.current) return;
+            setCodecError(`Live ${protocol.toUpperCase()} stream error: ${String(errDetail)}`);
+          });
+          player.load();
+          videoEl.play().then(() => setIsPlaying(true)).catch(() => {});
+        } catch (err: any) {
+          setCodecError(err?.message || `Failed to start ${protocol.toUpperCase()} stream.`);
+        }
+      } else {
+        setActiveEngine('native');
+        videoEl.play().then(() => setIsPlaying(true)).catch(() => {});
+      }
+
+      return () => {
+        destroyMpegtsPlayer();
+      };
     }
-    return () => { isCancelled = true; };
-  }, [fileObj, videoSrc]);
+
+    if (!fileObj) {
+      setDetectedTracks([]);
+      setIsScanningTracks(false);
+      return;
+    }
+
+    let isCancelled = false;
+    setIsScanningTracks(true);
+
+    inspectMediaContainer(fileObj)
+      .then((info) => {
+        if (isCancelled || sessionId !== activeLessonSessionRef.current) return;
+
+        setMediaInfo(info);
+        setEmbeddedSubtitles(info.subtitleTracks);
+
+        if (info.audioTracks.length > 0) {
+          const mapped: AudioTrackOption[] = info.audioTracks.map((et, idx) => ({
+            id: et.id,
+            label: et.label,
+            language: et.language,
+            languageCode: et.languageCode,
+            codec: et.codec,
+            isEmbedded: true,
+            embeddedIndex: idx,
+            trackId: et.trackId
+          }));
+          setDetectedTracks(mapped);
+        }
+
+        // Route to optimal playback engine
+        if (info.recommendedEngine === 'mpegts' && mpegts.isSupported() && videoRef.current) {
+          setActiveEngine('mpegts');
+          try {
+            const isFlv = info.extension === 'flv' || info.container.includes('FLV');
+            const player = mpegts.createPlayer(
+              {
+                type: isFlv ? 'flv' : 'mpegts',
+                url: videoSrc,
+                isLive: false
+              },
+              {
+                enableWorker: false,
+                lazyLoad: false
+              }
+            );
+            mpegtsPlayerRef.current = player;
+            player.attachMediaElement(videoRef.current);
+            player.on(mpegts.Events.ERROR, (_errType, errDetail) => {
+              if (sessionId !== activeLessonSessionRef.current) return;
+              console.warn('[VideoPlayer] mpegts.js error, escalating to Universal FFmpeg Engine:', errDetail);
+              destroyMpegtsPlayer();
+              if (!hasAttemptedFallbackRef.current) {
+                hasAttemptedFallbackRef.current = true;
+                runUniversalVideoConversion(fileObj, 'remux-audio-aac', sessionId);
+              }
+            });
+            player.load();
+          } catch (err) {
+            console.warn('[VideoPlayer] mpegts.js init error, escalating to FFmpeg:', err);
+            destroyMpegtsPlayer();
+            hasAttemptedFallbackRef.current = true;
+            runUniversalVideoConversion(fileObj, 'remux-audio-aac', sessionId);
+          }
+        } else if (info.recommendedEngine === 'ffmpeg-audio-bridge') {
+          // Hardware video plays instantly while FFmpeg decodes unsupported AC-3/DTS/TrueHD/WMA audio!
+          const primaryAudio = info.audioTracks[0];
+          runUniversalAudioBridge(fileObj, 0, primaryAudio?.codec, sessionId, 'default');
+        } else if (info.recommendedEngine === 'ffmpeg-remux') {
+          hasAttemptedFallbackRef.current = true;
+          const primaryAudio = info.audioTracks[0];
+          const preferred: RemuxTranscodeMode =
+            primaryAudio && primaryAudio.browserSupported === false ? 'remux-audio-aac' : 'remux-copy';
+          runUniversalVideoConversion(fileObj, preferred, sessionId);
+        } else if (info.recommendedEngine === 'ffmpeg-transcode') {
+          hasAttemptedFallbackRef.current = true;
+          runUniversalVideoConversion(fileObj, 'full-transcode', sessionId);
+        } else {
+          setActiveEngine('native');
+        }
+      })
+      .catch(err => console.warn('[VideoPlayer] Media inspection error:', err))
+      .finally(() => {
+        if (!isCancelled && sessionId === activeLessonSessionRef.current) {
+          setIsScanningTracks(false);
+        }
+      });
+
+    return () => {
+      isCancelled = true;
+      destroyMpegtsPlayer();
+      destroyStreamingAudioBridge();
+    };
+  }, [fileObj, videoSrc, destroyMpegtsPlayer, destroyStreamingAudioBridge, runUniversalVideoConversion, runUniversalAudioBridge]);
+
+  // Safety-net handler if native <video> fails to decode (e.g. HEVC 10-bit, weird profile, unsupported codec)
+  const handleVideoMediaError = useCallback(() => {
+    if (!fileObj || codecJobProgress || hasAttemptedFallbackRef.current) return;
+    const v = videoRef.current;
+    if (!v || !v.error) return;
+    // MEDIA_ERR_DECODE (3) or MEDIA_ERR_SRC_NOT_SUPPORTED (4)
+    if (v.error.code === 3 || v.error.code === 4) {
+      console.warn(`[VideoPlayer] Native HTML5 video failed (code ${v.error.code}) — activating Universal Codec Engine`);
+      hasAttemptedFallbackRef.current = true;
+      const sessionId = activeLessonSessionRef.current;
+      runUniversalVideoConversion(fileObj, 'remux-audio-aac', sessionId);
+    }
+  }, [fileObj, codecJobProgress, runUniversalVideoConversion]);
 
   // Merge prop tracks and directly detected tracks without duplicates
   const rawTrackList = [
@@ -188,35 +770,86 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const embeddedList = rawTrackList.filter(t => t.isEmbedded);
   const externalList = rawTrackList.filter(t => !t.isEmbedded);
 
-  // Assemble complete audio tracks list with VLC parity
+  // Assemble complete audio tracks list with VLC parity (including HLS/DASH stream audio tracks!)
+  const resolveTrackUrl = (trackId: string, existingUrl?: string) => {
+    if (streamingAudioUrl && streamingAudioTrackKey === trackId) return streamingAudioUrl;
+    return extractedBlobUrls[trackId] || existingUrl;
+  };
+
   const allAudioTracks: AudioTrackOption[] = [
-    ...(embeddedList.length > 0
-      ? [
-          {
-            ...embeddedList[0],
-            id: 'default',
-            label: `${embeddedList[0].label} (Main)`,
-            url: undefined
-          },
-          ...embeddedList.slice(1).map(t => ({
-            ...t,
-            url: extractedBlobUrls[t.id] || t.url
-          }))
-        ]
-      : [
-          {
-            id: 'default',
-            label: internalAudioTracks.length > 0 ? `${internalAudioTracks[0].label} (Default)` : 'Default Audio (Main)',
-            language: internalAudioTracks[0]?.language || 'default'
-          },
-          ...internalAudioTracks.slice(1)
-        ]
+    ...(streamAudioTracks.length > 0
+      ? streamAudioTracks
+      : embeddedList.length > 0
+        ? [
+            {
+              ...embeddedList[0],
+              id: 'default',
+              label: `${embeddedList[0].label} (Main)`,
+              url: resolveTrackUrl('default', undefined)
+            },
+            ...embeddedList.slice(1).map(t => ({
+              ...t,
+              url: resolveTrackUrl(t.id, t.url)
+            }))
+          ]
+        : [
+            {
+              id: 'default',
+              label: internalAudioTracks.length > 0 ? `${internalAudioTracks[0].label} (Default)` : 'Default Audio (Main)',
+              language: internalAudioTracks[0]?.language || 'default',
+              url: resolveTrackUrl('default', undefined)
+            },
+            ...internalAudioTracks.slice(1)
+          ]
     ),
     ...externalList,
     ...customAudioTracks
   ];
 
   const activeAudioTrack = allAudioTracks.find(t => t.id === selectedAudioTrackId) || allAudioTracks[0];
+
+  // Single authoritative effect to bind audioRef.src ONCE per URL (prevents MediaSource double-attach!)
+  useEffect(() => {
+    const a = audioRef.current;
+    const v = videoRef.current;
+    if (!a) return;
+
+    const targetUrl = activeAudioTrack?.url || '';
+    const currentBound = a.dataset.boundSrc || '';
+
+    if (!targetUrl) {
+      if (currentBound) {
+        a.pause();
+        a.removeAttribute('src');
+        a.dataset.boundSrc = '';
+        a.load();
+      }
+      return;
+    }
+
+    if (currentBound !== targetUrl) {
+      a.dataset.boundSrc = targetUrl;
+      a.src = targetUrl;
+      a.playbackRate = v ? v.playbackRate : playbackRate;
+      a.volume = isMutedRef.current ? 0 : volumeRef.current;
+      a.muted = isMutedRef.current;
+
+      if (v) {
+        v.muted = true;
+        const targetT = Math.max(0, v.currentTime + audioSyncOffsetRef.current);
+        if (!streamingAudioBridgeRef.current) {
+          try {
+            a.currentTime = targetT;
+          } catch {
+            // ignore until metadata loads
+          }
+          if (!v.paused) {
+            a.play().catch(err => console.log('Audio bind play err:', err));
+          }
+        }
+      }
+    }
+  }, [activeAudioTrack?.url, playbackRate]);
 
   // Reset states on source change
   useEffect(() => {
@@ -243,7 +876,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     setIsCountdownActive(false);
     if (audioRef.current) {
       audioRef.current.pause();
-      audioRef.current.currentTime = 0;
+      audioRef.current.removeAttribute('src');
+      audioRef.current.dataset.boundSrc = '';
+      audioRef.current.load();
     }
     if (videoRef.current) {
       videoRef.current.playbackRate = playbackRate;
@@ -284,6 +919,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         setShowSpeedMenu(false);
         setShowAudioMenu(false);
         setShowSubtitleMenu(false);
+        setShowQualityMenu(false);
+        setShowCastMenu(false);
       }
     };
     window.addEventListener('click', handleOutsideClick);
@@ -340,6 +977,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           e.preventDefault();
           cycleAudioTrack();
           break;
+        case 'KeyI':
+          e.preventDefault();
+          setShowCodecInfoModal(prev => !prev);
+          break;
+        case 'KeyP':
+          e.preventDefault();
+          handleTogglePiP();
+          break;
       }
     };
 
@@ -383,7 +1028,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     } else {
       videoRef.current.play().catch(err => console.log('Playback error:', err));
       if (audioRef.current && activeAudioTrack.url) {
-        audioRef.current.currentTime = Math.max(0, videoRef.current.currentTime + audioSyncOffset);
+        videoRef.current.muted = true;
+        const rawT = Math.max(0, videoRef.current.currentTime + audioSyncOffset);
+        const snappedT = snapAudioTimeToBuffered(audioRef.current, rawT);
+        try {
+          audioRef.current.currentTime = snappedT;
+        } catch {
+          // ignore
+        }
         audioRef.current.play().catch(err => console.log('Audio playback error:', err));
       }
       setIsPlaying(true);
@@ -398,6 +1050,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     );
     videoRef.current.currentTime = newTime;
     setCurrentTimeState(newTime);
+    streamingAudioBridgeRef.current?.notifyTime(newTime);
     if (audioRef.current && activeAudioTrack.url) {
       audioRef.current.currentTime = Math.max(0, newTime + audioSyncOffset);
     }
@@ -434,11 +1087,71 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     return activeBookmarks.find(bm => Math.abs(bm.timestamp - hoverTime) <= 3);
   }, [activeBookmarks, hoverTime]);
 
-  const requestPreviewSeek = useCallback((targetTime: number) => {
+  // Draw decoded frame to preview canvas
+  const drawVideoToCanvas = useCallback(() => {
+    const videoEl = previewVideoRef.current;
+    const canvas = previewCanvasRef.current;
+    if (!videoEl || !canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    try {
+      if (videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
+        ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
+        setHasRenderedFrame(true);
+
+        // Cache this frame for fast return scrubbing (round to nearest 2 seconds)
+        const key = Math.round(videoEl.currentTime / 2) * 2;
+        if (frameCacheRef.current.size < 60) {
+          try {
+            const data = ctx.getImageData(0, 0, canvas.width, canvas.height);
+            frameCacheRef.current.set(key, data);
+          } catch {
+            // ignore
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  // Try to paint immediately from in-memory cache
+  const tryRenderFromCache = useCallback((targetTime: number): boolean => {
+    const canvas = previewCanvasRef.current;
+    if (!canvas) return false;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return false;
+
+    const key = Math.round(targetTime / 2) * 2;
+    const cached = frameCacheRef.current.get(key);
+    if (cached) {
+      try {
+        ctx.putImageData(cached, 0, 0);
+        setHasRenderedFrame(true);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }, []);
+
+  const executePreviewSeek = useCallback((targetTime: number) => {
     const videoEl = previewVideoRef.current;
     if (!videoEl || !duration || isNaN(targetTime)) return;
     const clampedTime = Math.max(0, Math.min(duration, targetTime));
 
+    // Instant cache hit: render immediately with 0ms delay!
+    if (tryRenderFromCache(clampedTime)) {
+      setIsPreviewLoading(false);
+      if (loadingIndicatorTimerRef.current) clearTimeout(loadingIndicatorTimerRef.current);
+      if (seekWatchdogTimerRef.current) clearTimeout(seekWatchdogTimerRef.current);
+      isPreviewSeekingRef.current = false;
+      return;
+    }
+
+    // If already seeking, queue this as the next target
     if (isPreviewSeekingRef.current) {
       pendingPreviewTimeRef.current = clampedTime;
       return;
@@ -450,55 +1163,114 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     }
 
     isPreviewSeekingRef.current = true;
-    setIsPreviewLoading(true);
+    lastRequestedTimeRef.current = clampedTime;
+
+    // Show loading spinner ONLY if seek takes > 250ms (never flicker on fast seeks!)
+    if (loadingIndicatorTimerRef.current) clearTimeout(loadingIndicatorTimerRef.current);
+    loadingIndicatorTimerRef.current = setTimeout(() => {
+      if (isPreviewSeekingRef.current) {
+        setIsPreviewLoading(true);
+      }
+    }, 250);
+
+    // Watchdog Anti-Stall: If seeked does not fire within 500ms, unlock and recover
+    if (seekWatchdogTimerRef.current) clearTimeout(seekWatchdogTimerRef.current);
+    seekWatchdogTimerRef.current = setTimeout(() => {
+      if (isPreviewSeekingRef.current) {
+        isPreviewSeekingRef.current = false;
+        setIsPreviewLoading(false);
+        if (pendingPreviewTimeRef.current !== null) {
+          const next = pendingPreviewTimeRef.current;
+          pendingPreviewTimeRef.current = null;
+          executePreviewSeek(next);
+        }
+      }
+    }, 500);
 
     try {
-      if ('fastSeek' in videoEl && typeof (videoEl as any).fastSeek === 'function') {
-        (videoEl as any).fastSeek(clampedTime);
-      } else {
-        videoEl.currentTime = clampedTime;
-      }
+      videoEl.currentTime = clampedTime;
     } catch {
       isPreviewSeekingRef.current = false;
       setIsPreviewLoading(false);
+      if (seekWatchdogTimerRef.current) clearTimeout(seekWatchdogTimerRef.current);
+      if (loadingIndicatorTimerRef.current) clearTimeout(loadingIndicatorTimerRef.current);
     }
-  }, [duration]);
+  }, [duration, tryRenderFromCache]);
+
+  const schedulePreviewSeek = useCallback((targetTime: number) => {
+    // Instant cache hit
+    if (tryRenderFromCache(targetTime)) {
+      setIsPreviewLoading(false);
+      if (seekDebounceTimerRef.current) clearTimeout(seekDebounceTimerRef.current);
+      return;
+    }
+
+    // Debounce seeks by 35ms during rapid cursor movement to protect decoder pipeline
+    if (seekDebounceTimerRef.current) {
+      clearTimeout(seekDebounceTimerRef.current);
+    }
+    seekDebounceTimerRef.current = setTimeout(() => {
+      executePreviewSeek(targetTime);
+    }, 35);
+  }, [executePreviewSeek, tryRenderFromCache]);
 
   const handlePreviewSeeked = useCallback(() => {
+    if (loadingIndicatorTimerRef.current) clearTimeout(loadingIndicatorTimerRef.current);
+    if (seekWatchdogTimerRef.current) clearTimeout(seekWatchdogTimerRef.current);
     setIsPreviewLoading(false);
     isPreviewSeekingRef.current = false;
+
+    // Draw newly decoded frame to canvas immediately
+    drawVideoToCanvas();
+
     if (pendingPreviewTimeRef.current !== null) {
       const nextTime = pendingPreviewTimeRef.current;
       pendingPreviewTimeRef.current = null;
-      requestPreviewSeek(nextTime);
+      executePreviewSeek(nextTime);
     }
-  }, [requestPreviewSeek]);
+  }, [drawVideoToCanvas, executePreviewSeek]);
 
   const handlePreviewLoadedMetadata = useCallback(() => {
+    const videoEl = previewVideoRef.current;
+    if (videoEl) {
+      try {
+        videoEl.currentTime = 0;
+      } catch {
+        // ignore
+      }
+    }
     if (pendingPreviewTimeRef.current !== null) {
       const t = pendingPreviewTimeRef.current;
       pendingPreviewTimeRef.current = null;
-      requestPreviewSeek(t);
+      executePreviewSeek(t);
     }
-  }, [requestPreviewSeek]);
+  }, [executePreviewSeek]);
 
   const handlePreviewError = useCallback(() => {
+    if (loadingIndicatorTimerRef.current) clearTimeout(loadingIndicatorTimerRef.current);
+    if (seekWatchdogTimerRef.current) clearTimeout(seekWatchdogTimerRef.current);
     setIsPreviewLoading(false);
     isPreviewSeekingRef.current = false;
   }, []);
 
   useEffect(() => {
-    if (previewVideoRef.current && videoSrc) {
+    frameCacheRef.current.clear();
+    setHasRenderedFrame(false);
+    setIsPreviewLoading(false);
+    isPreviewSeekingRef.current = false;
+    pendingPreviewTimeRef.current = null;
+    if (seekWatchdogTimerRef.current) clearTimeout(seekWatchdogTimerRef.current);
+    if (loadingIndicatorTimerRef.current) clearTimeout(loadingIndicatorTimerRef.current);
+    if (seekDebounceTimerRef.current) clearTimeout(seekDebounceTimerRef.current);
+
+    if (previewVideoRef.current && effectiveVideoSrc) {
       try {
         previewVideoRef.current.currentTime = 0;
       } catch {
         // ignore
       }
     }
-    setIsPreviewLoading(false);
-    isPreviewSeekingRef.current = false;
-    pendingPreviewTimeRef.current = null;
-  }, [videoSrc]);
+  }, [effectiveVideoSrc]);
 
   const handleTimelineMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!duration || !progressBarRef.current) return;
@@ -524,11 +1296,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
     setHoverX(offsetX);
     setHoverTime(newTime);
-    requestPreviewSeek(newTime);
+    schedulePreviewSeek(newTime);
 
     if (videoRef.current) {
       videoRef.current.currentTime = newTime;
       setCurrentTimeState(newTime);
+      streamingAudioBridgeRef.current?.notifyTime(newTime);
       if (audioRef.current && activeAudioTrack.url) {
         audioRef.current.currentTime = Math.max(0, newTime + audioSyncOffset);
       }
@@ -561,7 +1334,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       }
 
       setHoverTime(targetTime);
-      requestPreviewSeek(targetTime);
+      schedulePreviewSeek(targetTime);
 
       if (videoRef.current) {
         videoRef.current.currentTime = targetTime;
@@ -575,6 +1348,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     const handleGlobalMouseUp = () => {
       setIsScrubbing(false);
       setIsPreciseSeeking(false);
+      if (videoRef.current) {
+        streamingAudioBridgeRef.current?.notifyTime(videoRef.current.currentTime);
+      }
 
       if (wasPlayingBeforeScrubRef.current && videoRef.current) {
         videoRef.current.play().catch(err => console.log('Playback error after scrub:', err));
@@ -592,7 +1368,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       window.removeEventListener('mousemove', handleGlobalMouseMove);
       window.removeEventListener('mouseup', handleGlobalMouseUp);
     };
-  }, [isScrubbing, duration, requestPreviewSeek, activeAudioTrack, audioSyncOffset]);
+  }, [isScrubbing, duration, schedulePreviewSeek, activeAudioTrack, audioSyncOffset]);
 
   const handleTimelineMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!duration || !progressBarRef.current || isScrubbing) return;
@@ -604,7 +1380,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     setHoverX(offsetX);
     setHoverTime(time);
     setIsHoveringTimeline(true);
-    requestPreviewSeek(time);
+    schedulePreviewSeek(time);
   };
 
   const handleTimelineMouseEnter = () => {
@@ -639,11 +1415,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
     setHoverX(offsetX);
     setHoverTime(newTime);
-    requestPreviewSeek(newTime);
+    schedulePreviewSeek(newTime);
 
     if (videoRef.current) {
       videoRef.current.currentTime = newTime;
       setCurrentTimeState(newTime);
+      streamingAudioBridgeRef.current?.notifyTime(newTime);
       if (audioRef.current && activeAudioTrack.url) {
         audioRef.current.currentTime = Math.max(0, newTime + audioSyncOffset);
       }
@@ -673,7 +1450,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     }
 
     setHoverTime(targetTime);
-    requestPreviewSeek(targetTime);
+    schedulePreviewSeek(targetTime);
 
     if (videoRef.current) {
       videoRef.current.currentTime = targetTime;
@@ -765,7 +1542,25 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
     if (!videoRef.current) return;
 
+    // 0. HLS / MPEG-DASH multi-track stream audio switching
+    if (trackId.startsWith('hls_audio_') && hlsRef.current && track?.internalIndex !== undefined) {
+      hlsRef.current.audioTrack = track.internalIndex;
+      return;
+    }
+    if (trackId.startsWith('dash_audio_') && dashPlayerRef.current && track?.internalIndex !== undefined) {
+      const dashTracks = dashPlayerRef.current.getTracksFor('audio') || [];
+      if (dashTracks[track.internalIndex]) {
+        dashPlayerRef.current.setCurrentTrack(dashTracks[track.internalIndex]);
+      }
+      return;
+    }
+
     if (trackId === 'default') {
+      const bridgedDefaultUrl = extractedBlobUrls['default'];
+      if (bridgedDefaultUrl) {
+        playExternalAudio(bridgedDefaultUrl);
+        return;
+      }
       if (audioRef.current) {
         audioRef.current.pause();
       }
@@ -781,7 +1576,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
     // 1. Check if browser supports native container audioTracks (e.g. Safari or Chrome with flag)
     const videoEl = videoRef.current as any;
-    if (videoEl.audioTracks && videoEl.audioTracks.length > 1) {
+    const isCodecSupportedNatively = !track?.codec || ['AAC', 'MP3', 'Opus', 'Vorbis', 'FLAC'].includes(track.codec);
+    if (videoEl.audioTracks && videoEl.audioTracks.length > 1 && isCodecSupportedNatively) {
       if (audioRef.current) audioRef.current.pause();
       const targetIdx = track?.embeddedIndex !== undefined ? track.embeddedIndex : (track?.internalIndex || 0);
       for (let i = 0; i < videoEl.audioTracks.length; i++) {
@@ -798,24 +1594,60 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       return;
     }
 
-    // 3. If it's an embedded track that needs demuxing/extraction in Chromium
+    // 3. Embedded track extraction: try instant pure-JS MP4 AAC demuxer first, then Universal FFmpeg Codec Engine (MKV/AVI/TS/MOV/AC-3/E-AC-3/DTS/TrueHD/Opus/FLAC/WMA/MP3)
     if (track?.isEmbedded && fileObj) {
       setIsExtractingAudio(true);
       setResumeNotice(`Demuxing ${track.label}...`);
+      const sessionId = activeLessonSessionRef.current;
       try {
         const targetTrackId = track.trackId || (track.embeddedIndex !== undefined ? track.embeddedIndex + 1 : 1);
-        const extractedUrl = await extractMp4AudioTrack(fileObj, targetTrackId);
+        const streamIndex = track.embeddedIndex !== undefined ? track.embeddedIndex : 0;
+
+        // Fast path: Pure JS ADTS extraction for AAC in MP4/MOV
+        let extractedUrl = await extractMp4AudioTrack(fileObj, targetTrackId);
+
+        // Universal VLC parity path: Real-Time StreamingAudioBridge for large movies (E-AC-3 / AC-3 / DTS / TrueHD / MKV / AVI / TS)
+        if (!extractedUrl) {
+          if (isStreamingAudioBridgeSupported() && (fileObj.size > 40 * 1024 * 1024 || duration > 90)) {
+            await runUniversalAudioBridge(fileObj, streamIndex, track.codec, sessionId, track.id);
+            setIsExtractingAudio(false);
+            return;
+          }
+
+          extractedUrl = await extractUniversalAudioTrack(
+            fileObj,
+            streamIndex,
+            track.codec,
+            (prog) => {
+              if (sessionId !== activeLessonSessionRef.current) return;
+              setAudioBridgeProgress(prog);
+            }
+          );
+          if (sessionId === activeLessonSessionRef.current) {
+            setAudioBridgeProgress(null);
+          }
+        }
+
+        if (sessionId !== activeLessonSessionRef.current) {
+          if (extractedUrl) URL.revokeObjectURL(extractedUrl);
+          return;
+        }
+
         if (extractedUrl) {
-          setExtractedBlobUrls(prev => ({ ...prev, [track.id]: extractedUrl }));
+          setExtractedBlobUrls(prev => ({ ...prev, [track.id]: extractedUrl! }));
           playExternalAudio(extractedUrl);
+          setActiveEngine(prev => prev === 'native' ? 'ffmpeg-audio-bridge' : prev);
           setResumeNotice(`Playing: ${track.label}`);
           setTimeout(() => setResumeNotice(''), 3000);
         } else {
-          setResumeNotice(`Track active: ${track.label}`);
+          setResumeNotice(`Could not extract ${track.label}`);
           setTimeout(() => setResumeNotice(''), 4000);
         }
       } catch (err) {
         console.warn('Audio extraction error:', err);
+        setAudioBridgeProgress(null);
+        setResumeNotice(`Failed to decode ${track.label}`);
+        setTimeout(() => setResumeNotice(''), 3500);
       } finally {
         setIsExtractingAudio(false);
       }
@@ -826,8 +1658,17 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     if (!videoRef.current) return;
     videoRef.current.muted = true;
     if (audioRef.current) {
-      audioRef.current.src = url;
-      audioRef.current.currentTime = Math.max(0, videoRef.current.currentTime + audioSyncOffset);
+      if (audioRef.current.dataset.boundSrc !== url) {
+        audioRef.current.dataset.boundSrc = url;
+        audioRef.current.src = url;
+      }
+      const rawT = Math.max(0, videoRef.current.currentTime + audioSyncOffset);
+      const snappedT = snapAudioTimeToBuffered(audioRef.current, rawT);
+      try {
+        audioRef.current.currentTime = snappedT;
+      } catch {
+        // ignore until metadata loads
+      }
       audioRef.current.playbackRate = playbackRate;
       audioRef.current.volume = isMuted ? 0 : volume;
       audioRef.current.muted = isMuted;
@@ -881,6 +1722,71 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     } else {
       document.exitFullscreen();
       setIsFullscreen(false);
+    }
+  };
+
+  // Sync PiP events & close second-screen cast window on unmount
+  useEffect(() => {
+    const v = videoRef.current;
+    if (!v) return;
+    const onEnterPiP = () => setIsInPiP(true);
+    const onLeavePiP = () => setIsInPiP(false);
+    v.addEventListener('enterpictureinpicture', onEnterPiP);
+    v.addEventListener('leavepictureinpicture', onLeavePiP);
+    return () => {
+      v.removeEventListener('enterpictureinpicture', onEnterPiP);
+      v.removeEventListener('leavepictureinpicture', onLeavePiP);
+      if (secondScreenWinRef.current && !secondScreenWinRef.current.closed) {
+        try { secondScreenWinRef.current.close(); } catch { /* ignore */ }
+      }
+    };
+  }, []);
+
+  const handleWirelessCast = async () => {
+    setShowCastMenu(false);
+    if (!videoRef.current) return;
+    const res = await promptWirelessCast(videoRef.current);
+    setResumeNotice(res.message);
+    setTimeout(() => setResumeNotice(''), 4500);
+  };
+
+  const handleTogglePiP = async () => {
+    setShowCastMenu(false);
+    if (!videoRef.current) return;
+    try {
+      const entered = await toggleVideoPiP(videoRef.current);
+      setIsInPiP(entered);
+      setResumeNotice(entered ? 'Picture-in-Picture Active' : 'Exited Picture-in-Picture');
+      setTimeout(() => setResumeNotice(''), 2500);
+    } catch (err: any) {
+      setResumeNotice(err?.message || 'Picture-in-Picture unavailable');
+      setTimeout(() => setResumeNotice(''), 3000);
+    }
+  };
+
+  const handleToggleSecondScreen = () => {
+    setShowCastMenu(false);
+    if (secondScreenWinRef.current && !secondScreenWinRef.current.closed) {
+      secondScreenWinRef.current.close();
+      secondScreenWinRef.current = null;
+      setIsSecondScreenOpen(false);
+      setResumeNotice('Closed Second-Screen Cast Window');
+      setTimeout(() => setResumeNotice(''), 2500);
+      return;
+    }
+    if (!videoRef.current) return;
+    const win = openSecondScreenCastWindow(videoRef.current, lessonName, () => {
+      secondScreenWinRef.current = null;
+      setIsSecondScreenOpen(false);
+    });
+    if (win) {
+      secondScreenWinRef.current = win;
+      setIsSecondScreenOpen(true);
+      setResumeNotice('Casting to Second-Screen Cinema Window — drag to TV/Monitor & click Fullscreen');
+      setTimeout(() => setResumeNotice(''), 4500);
+    } else {
+      setResumeNotice('Popup blocked — allow popups for Second-Screen TV Cinema Window');
+      setTimeout(() => setResumeNotice(''), 4000);
     }
   };
 
@@ -953,15 +1859,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     if (!file) return;
 
     try {
-      let trackUrl: string;
-      if (file.name.toLowerCase().endsWith('.srt')) {
-        const srtText = await file.text();
-        const vttText = srtToVtt(srtText);
-        const vttBlob = new Blob([vttText], { type: 'text/vtt' });
-        trackUrl = URL.createObjectURL(vttBlob);
-      } else {
-        trackUrl = URL.createObjectURL(file);
-      }
+      const rawText = await file.text();
+      const vttText = convertSubtitleToVtt(rawText, file.name);
+      const vttBlob = new Blob([vttText], { type: 'text/vtt' });
+      const trackUrl = URL.createObjectURL(vttBlob);
 
       const newTrack: SubtitleTrackUrl = {
         label: file.name.replace(/\.[^/.]+$/, ''),
@@ -990,6 +1891,48 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     setShowSubtitleMenu(false);
   };
 
+  const handleExtractEmbeddedSubtitle = async (sub: DetectedSubtitleTrack) => {
+    if (!fileObj || isExtractingSubtitle) return;
+    if (!sub.textBased) {
+      setResumeNotice(`${sub.codec} is a bitmap subtitle track (text tracks SRT/ASS/VTT supported)`);
+      setTimeout(() => setResumeNotice(''), 3500);
+      return;
+    }
+
+    const sessionId = activeLessonSessionRef.current;
+    setIsExtractingSubtitle(true);
+    setResumeNotice(`Extracting subtitle: ${sub.label}...`);
+    try {
+      const vttUrl = await extractUniversalSubtitleTrack(fileObj, sub.streamIndex);
+      if (sessionId !== activeLessonSessionRef.current) {
+        URL.revokeObjectURL(vttUrl);
+        return;
+      }
+
+      const newTrack: SubtitleTrackUrl = {
+        label: sub.label,
+        srclang: sub.languageCode || 'en',
+        url: vttUrl,
+        isCustom: true
+      };
+
+      const newIdx = allSubtitles.length;
+      setCustomSubtitles(prev => [...prev, newTrack]);
+      setSelectedSubtitleIndex(newIdx);
+      setIsSubtitlesOn(true);
+      setTimeout(() => applySubtitleMode(true, newIdx), 120);
+      setResumeNotice(`Captions On: ${sub.label}`);
+      setTimeout(() => setResumeNotice(''), 3000);
+    } catch (err) {
+      console.warn('Embedded subtitle extraction error:', err);
+      setResumeNotice(`Could not extract ${sub.label}`);
+      setTimeout(() => setResumeNotice(''), 3500);
+    } finally {
+      setIsExtractingSubtitle(false);
+      setShowSubtitleMenu(false);
+    }
+  };
+
   // Sync subtitles track visibility
   useEffect(() => {
     applySubtitleMode(isSubtitlesOn, selectedSubtitleIndex);
@@ -998,7 +1941,13 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const handleLoadedMetadata = () => {
     if (!videoRef.current) return;
     const videoDuration = videoRef.current.duration;
-    setDuration(videoDuration);
+    if (!Number.isFinite(videoDuration) || videoDuration === Infinity) {
+      setIsLiveStream(true);
+      setDuration(0);
+    } else {
+      setDuration(videoDuration);
+      streamingAudioBridgeRef.current?.setDuration(videoDuration);
+    }
 
     // Apply subtitle track mode
     applySubtitleMode(isSubtitlesOn, selectedSubtitleIndex);
@@ -1025,11 +1974,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     if (savedTime > 2 && savedTime < videoDuration - 5) {
       videoRef.current.currentTime = savedTime;
       setCurrentTimeState(savedTime);
+      streamingAudioBridgeRef.current?.notifyTime(savedTime);
       if (audioRef.current && activeAudioTrack.url) {
         audioRef.current.currentTime = Math.max(0, savedTime + audioSyncOffset);
       }
       setResumeNotice(`Resumed from last position (${formatTime(savedTime)})`);
       setTimeout(() => setResumeNotice(''), 4000);
+    } else {
+      streamingAudioBridgeRef.current?.notifyTime(0);
     }
   };
 
@@ -1038,13 +1990,43 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     const time = videoRef.current.currentTime;
     setCurrentTimeState(time);
     onTimeUpdate(time);
+    streamingAudioBridgeRef.current?.notifyTime(time);
 
-    // Synchronize external audio drift
+    // Update buffered stream range indicator
+    try {
+      const b = videoRef.current.buffered;
+      const d = videoRef.current.duration;
+      if (b.length > 0 && Number.isFinite(d) && d > 0) {
+        const end = b.end(b.length - 1);
+        setBufferedPercent(Math.min(100, Math.max(0, (end / d) * 100)));
+      }
+    } catch {
+      // ignore
+    }
+
+    // Synchronize external / streamed audio drift
     if (audioRef.current && activeAudioTrack.url && isPlaying) {
       const targetTime = Math.max(0, time + audioSyncOffset);
-      const drift = Math.abs(audioRef.current.currentTime - targetTime);
-      if (drift > 0.25) {
-        audioRef.current.currentTime = targetTime;
+      const bridge = streamingAudioBridgeRef.current;
+      if (bridge) {
+        if (bridge.isTimeBuffered(targetTime)) {
+          const snappedT = snapAudioTimeToBuffered(audioRef.current, targetTime);
+          if (Math.abs(audioRef.current.currentTime - snappedT) > 0.3) {
+            try {
+              audioRef.current.currentTime = snappedT;
+            } catch {
+              // ignore
+            }
+          }
+          if (audioRef.current.paused) {
+            audioRef.current.play().catch(() => {});
+          }
+        }
+      } else {
+        const drift = Math.abs(audioRef.current.currentTime - targetTime);
+        if (drift > 0.25) {
+          audioRef.current.currentTime = targetTime;
+        }
       }
     }
     
@@ -1208,11 +2190,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         position: 'relative',
         width: '100%',
         height: '100%',
-        backgroundColor: '#000',
+        backgroundColor: '#050508',
         borderRadius: isFullscreen ? '0px' : '16px',
         overflow: 'hidden',
-        boxShadow: isFullscreen ? 'none' : 'var(--shadow-lg)',
-        border: isFullscreen ? 'none' : '1px solid var(--border-color)',
+        boxShadow: isFullscreen ? 'none' : '0 24px 64px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.04)',
+        border: isFullscreen ? 'none' : '1px solid rgba(255, 255, 255, 0.09)',
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center'
@@ -1220,12 +2202,39 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     >
       <video
         ref={videoRef}
-        src={videoSrc}
+        src={(activeEngine === 'mpegts' || activeEngine === 'hls' || activeEngine === 'dash') ? undefined : effectiveVideoSrc}
         onClick={togglePlay}
         onDoubleClick={toggleFullscreen}
         onLoadedMetadata={handleLoadedMetadata}
         onTimeUpdate={handleTimeUpdate}
         onEnded={handleVideoEnded}
+        onError={handleVideoMediaError}
+        onPlay={() => {
+          setIsPlaying(true);
+          if (audioRef.current && activeAudioTrack.url && videoRef.current) {
+            videoRef.current.muted = true;
+            const rawT = Math.max(0, videoRef.current.currentTime + audioSyncOffsetRef.current);
+            const snappedT = snapAudioTimeToBuffered(audioRef.current, rawT);
+            try { audioRef.current.currentTime = snappedT; } catch { /* ignore */ }
+            audioRef.current.play().catch(() => {});
+          }
+        }}
+        onPause={() => {
+          setIsPlaying(false);
+          if (audioRef.current && activeAudioTrack.url) {
+            audioRef.current.pause();
+          }
+        }}
+        onSeeked={() => {
+          if (videoRef.current) {
+            streamingAudioBridgeRef.current?.notifyTime(videoRef.current.currentTime);
+            if (audioRef.current && activeAudioTrack.url) {
+              const rawT = Math.max(0, videoRef.current.currentTime + audioSyncOffsetRef.current);
+              const snappedT = snapAudioTimeToBuffered(audioRef.current, rawT);
+              try { audioRef.current.currentTime = snappedT; } catch { /* ignore */ }
+            }
+          }
+        }}
         style={{
           width: '100%',
           height: '100%',
@@ -1246,10 +2255,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         ))}
       </video>
 
-      {/* Hidden audio element for external audio track */}
+      {/* Hidden audio element for external / FFmpeg-bridged audio track (src bound once via useEffect to protect MediaSource) */}
       <audio
         ref={audioRef}
-        src={activeAudioTrack.url}
         preload="auto"
         style={{ display: 'none' }}
       />
@@ -1258,7 +2266,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       <input
         ref={fileInputRef}
         type="file"
-        accept="audio/*,.mp3,.wav,.m4a,.aac,.ogg,.flac"
+        accept="audio/*,.mp3,.wav,.m4a,.aac,.ogg,.oga,.opus,.flac,.wma,.ac3,.eac3,.dts,.alac,.aiff,.ape,.amr,.mka"
         style={{ display: 'none' }}
         onChange={handleCustomAudioUpload}
       />
@@ -1267,10 +2275,516 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       <input
         ref={subtitleFileInputRef}
         type="file"
-        accept=".vtt,.srt"
+        accept=".vtt,.srt,.ass,.ssa,.sbv,.sub,.lrc"
         style={{ display: 'none' }}
         onChange={handleCustomSubtitleLoad}
       />
+
+      {/* Universal Codec Engine Full-Screen Progress Overlay (AVI / WMV / DivX / HEVC / VOB / MKV Remux & Transcode) */}
+      {codecJobProgress && (
+        <div style={{
+          position: 'absolute',
+          inset: 0,
+          background: 'rgba(9, 9, 14, 0.92)',
+          backdropFilter: 'blur(14px)',
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+          justifyContent: 'center',
+          zIndex: 25,
+          padding: '28px',
+          textAlign: 'center',
+          gap: '16px',
+          animation: 'fadeIn 0.25s ease'
+        }}>
+          <div style={{
+            width: '56px',
+            height: '56px',
+            borderRadius: '16px',
+            background: 'linear-gradient(135deg, rgba(99, 102, 241, 0.25), rgba(59, 130, 246, 0.25))',
+            border: '1px solid rgba(99, 102, 241, 0.45)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            boxShadow: '0 0 28px rgba(99, 102, 241, 0.3)'
+          }}>
+            <Cpu size={28} color="#818cf8" style={{ animation: 'spin 3s linear infinite' }} />
+          </div>
+
+          <div style={{ maxWidth: '460px' }}>
+            <div style={{ fontSize: '0.72rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.08em', color: '#818cf8', marginBottom: '6px' }}>
+              Universal Codec Engine • VLC Compatibility Mode
+            </div>
+            <h3 style={{ fontSize: '1.1rem', fontWeight: 600, color: '#ffffff', marginBottom: '6px' }}>
+              {codecJobProgress.message}
+            </h3>
+            {codecJobProgress.detail && (
+              <p style={{ fontSize: '0.82rem', color: 'rgba(255,255,255,0.65)', lineHeight: 1.45 }}>
+                {codecJobProgress.detail}
+              </p>
+            )}
+            {mediaInfo && (
+              <div style={{
+                marginTop: '10px',
+                display: 'inline-flex',
+                flexWrap: 'wrap',
+                justifyContent: 'center',
+                gap: '6px'
+              }}>
+                <span style={{ fontSize: '0.7rem', padding: '2px 8px', borderRadius: '999px', background: 'rgba(255,255,255,0.08)', color: 'rgba(255,255,255,0.85)' }}>
+                  Container: {mediaInfo.container}
+                </span>
+                {mediaInfo.videoTracks[0] && (
+                  <span style={{ fontSize: '0.7rem', padding: '2px 8px', borderRadius: '999px', background: 'rgba(255,255,255,0.08)', color: 'rgba(255,255,255,0.85)' }}>
+                    Video: {mediaInfo.videoTracks[0].codec}
+                  </span>
+                )}
+                {mediaInfo.audioTracks[0] && (
+                  <span style={{ fontSize: '0.7rem', padding: '2px 8px', borderRadius: '999px', background: 'rgba(255,255,255,0.08)', color: 'rgba(255,255,255,0.85)' }}>
+                    Audio: {mediaInfo.audioTracks[0].codec}
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div style={{ width: '100%', maxWidth: '360px' }}>
+            <div style={{
+              width: '100%',
+              height: '6px',
+              borderRadius: '999px',
+              background: 'rgba(255,255,255,0.12)',
+              overflow: 'hidden'
+            }}>
+              <div style={{
+                width: `${Math.max(4, codecJobProgress.progress)}%`,
+                height: '100%',
+                background: 'linear-gradient(90deg, #6366f1, #38bdf8)',
+                borderRadius: '999px',
+                transition: 'width 0.25s ease'
+              }} />
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '6px', fontSize: '0.72rem', color: 'rgba(255,255,255,0.55)' }}>
+              <span>100% Client-Side (Private)</span>
+              <span>{codecJobProgress.progress}%</span>
+            </div>
+          </div>
+
+          <button
+            onClick={() => {
+              cancelActiveCodecJob();
+              setCodecJobProgress(null);
+              setActiveEngine('native');
+              setResumeNotice('Conversion cancelled — using native playback');
+              setTimeout(() => setResumeNotice(''), 3000);
+            }}
+            style={{
+              marginTop: '4px',
+              padding: '7px 16px',
+              borderRadius: '8px',
+              background: 'rgba(255,255,255,0.08)',
+              border: '1px solid rgba(255,255,255,0.16)',
+              color: 'rgba(255,255,255,0.85)',
+              fontSize: '0.78rem',
+              fontWeight: 500,
+              cursor: 'pointer'
+            }}
+          >
+            Cancel
+          </button>
+        </div>
+      )}
+
+      {/* Non-blocking Floating Pill for Universal Audio Bridge (One-Shot or Real-Time Streaming E-AC-3 / DDP 5.1 / AC-3 / DTS / TrueHD) */}
+      {(audioBridgeProgress || (streamingAudioStatus && streamingAudioStatus.state !== 'ready')) && !codecJobProgress && (
+        <div style={{
+          position: 'absolute',
+          top: '16px',
+          left: '50%',
+          transform: 'translateX(-50%)',
+          background: streamingAudioStatus?.state === 'error' ? 'rgba(40, 14, 18, 0.94)' : 'rgba(15, 17, 26, 0.92)',
+          backdropFilter: 'blur(12px)',
+          border: streamingAudioStatus?.state === 'error' ? '1px solid rgba(239, 68, 68, 0.55)' : '1px solid rgba(99, 102, 241, 0.45)',
+          borderRadius: '999px',
+          padding: '8px 16px',
+          display: 'flex',
+          alignItems: 'center',
+          gap: '10px',
+          zIndex: 22,
+          boxShadow: '0 8px 24px rgba(0, 0, 0, 0.6)',
+          maxWidth: '92%'
+        }}>
+          {streamingAudioStatus?.state === 'error' ? (
+            <AlertTriangle size={14} color="#f87171" style={{ flexShrink: 0 }} />
+          ) : (
+            <div style={{
+              width: '14px',
+              height: '14px',
+              border: '2px solid rgba(129, 140, 248, 0.3)',
+              borderTopColor: '#818cf8',
+              borderRadius: '50%',
+              animation: 'spin 0.7s linear infinite',
+              flexShrink: 0
+            }} />
+          )}
+          <span style={{ fontSize: '0.78rem', color: '#ffffff', fontWeight: 500, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+            {audioBridgeProgress
+              ? `${audioBridgeProgress.message} (${audioBridgeProgress.progress}%)`
+              : streamingAudioStatus?.message}
+          </span>
+          {streamingAudioStatus?.state === 'error' && fileObj && (
+            <>
+              <button
+                onClick={() => {
+                  const params = lastAudioBridgeParamsRef.current;
+                  runUniversalAudioBridge(
+                    params?.file || fileObj,
+                    params?.streamIndex ?? 0,
+                    params?.codecHint || 'E-AC-3',
+                    activeLessonSessionRef.current,
+                    params?.trackKey || 'default'
+                  );
+                }}
+                style={{
+                  background: 'rgba(16, 185, 129, 0.25)',
+                  border: '1px solid rgba(16, 185, 129, 0.55)',
+                  color: '#6ee7b7',
+                  borderRadius: '999px',
+                  padding: '2px 10px',
+                  fontSize: '0.7rem',
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                  flexShrink: 0
+                }}
+              >
+                Retry Audio
+              </button>
+              {fileObj.size <= 500 * 1024 * 1024 && (
+                <button
+                  onClick={() => runUniversalVideoConversion(fileObj, 'remux-audio-aac', activeLessonSessionRef.current)}
+                  style={{
+                    background: 'rgba(99, 102, 241, 0.25)',
+                    border: '1px solid rgba(99, 102, 241, 0.5)',
+                    color: '#c7d2fe',
+                    borderRadius: '999px',
+                    padding: '2px 10px',
+                    fontSize: '0.7rem',
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                    flexShrink: 0
+                  }}
+                >
+                  Remux MP4
+                </button>
+              )}
+            </>
+          )}
+          <button
+            onClick={() => {
+              cancelActiveCodecJob();
+              destroyStreamingAudioBridge();
+              setAudioBridgeProgress(null);
+            }}
+            title="Dismiss"
+            style={{
+              background: 'none',
+              border: 'none',
+              color: 'rgba(255,255,255,0.6)',
+              cursor: 'pointer',
+              padding: '2px',
+              display: 'flex',
+              alignItems: 'center'
+            }}
+          >
+            <X size={13} />
+          </button>
+        </div>
+      )}
+
+      {/* Codec Error / Recovery Overlay */}
+      {codecError && !codecJobProgress && (
+        <div style={{
+          position: 'absolute',
+          inset: 0,
+          background: 'rgba(9, 9, 14, 0.92)',
+          backdropFilter: 'blur(12px)',
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+          justifyContent: 'center',
+          zIndex: 24,
+          padding: '28px',
+          textAlign: 'center',
+          gap: '14px'
+        }}>
+          <AlertTriangle size={36} color="#f59e0b" />
+          <h3 style={{ fontSize: '1.05rem', fontWeight: 600, color: '#ffffff' }}>
+            Codec Compatibility Recovery
+          </h3>
+          <p style={{ fontSize: '0.84rem', color: 'rgba(255,255,255,0.7)', maxWidth: '440px', lineHeight: 1.5 }}>
+            {codecError}
+          </p>
+          <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', justifyContent: 'center' }}>
+            {fileObj && (
+              <button
+                onClick={() => runUniversalVideoConversion(fileObj, 'full-transcode', activeLessonSessionRef.current)}
+                style={{
+                  padding: '9px 18px',
+                  borderRadius: '8px',
+                  background: 'var(--gradient-accent)',
+                  border: 'none',
+                  color: '#ffffff',
+                  fontSize: '0.82rem',
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '6px'
+                }}
+              >
+                <RefreshCw size={14} />
+                Retry Universal Decode (H.264/AAC)
+              </button>
+            )}
+            <button
+              onClick={() => setCodecError(null)}
+              style={{
+                padding: '9px 16px',
+                borderRadius: '8px',
+                background: 'rgba(255,255,255,0.08)',
+                border: '1px solid rgba(255,255,255,0.16)',
+                color: '#ffffff',
+                fontSize: '0.82rem',
+                cursor: 'pointer'
+              }}
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* VLC-Style Media & Codec Information Modal (Shortcut: I) */}
+      {showCodecInfoModal && (
+        <div
+          onClick={() => setShowCodecInfoModal(false)}
+          style={{
+            position: 'absolute',
+            inset: 0,
+            background: 'rgba(0, 0, 0, 0.72)',
+            backdropFilter: 'blur(8px)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 40,
+            padding: '20px'
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              width: '100%',
+              maxWidth: '520px',
+              maxHeight: '85%',
+              overflowY: 'auto',
+              background: 'rgba(18, 19, 28, 0.97)',
+              border: '1px solid rgba(255,255,255,0.14)',
+              borderRadius: '14px',
+              padding: '20px',
+              boxShadow: '0 20px 50px rgba(0,0,0,0.75)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '14px',
+              color: '#f4f4f5'
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', borderBottom: '1px solid rgba(255,255,255,0.1)', paddingBottom: '10px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <Cpu size={18} color="#818cf8" />
+                <span style={{ fontWeight: 700, fontSize: '0.96rem' }}>Media & Codec Information (VLC Inspector)</span>
+              </div>
+              <button
+                onClick={() => setShowCodecInfoModal(false)}
+                style={{ background: 'none', border: 'none', color: 'rgba(255,255,255,0.65)', cursor: 'pointer', padding: '4px' }}
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            {/* Engine & Container Summary */}
+            <div className="vp-codec-grid">
+              <div style={{ background: 'rgba(255,255,255,0.04)', padding: '10px', borderRadius: '8px', border: '1px solid rgba(255,255,255,0.07)' }}>
+                <div style={{ color: 'rgba(255,255,255,0.5)', fontSize: '0.68rem', marginBottom: '3px' }}>ACTIVE ENGINE</div>
+                <div style={{ fontWeight: 600, color: activeEngine === 'native' ? '#34d399' : '#818cf8' }}>
+                  {activeEngine === 'native' && '⚡ Native Hardware'}
+                  {activeEngine === 'hls' && '📡 HLS Adaptive Stream (hls.js)'}
+                  {activeEngine === 'dash' && '📡 MPEG-DASH Adaptive Stream (dash.js)'}
+                  {activeEngine === 'mpegts' && '📡 MSE Stream Engine (mpegts.js)'}
+                  {activeEngine === 'ffmpeg-audio-bridge' && '🎧 Universal Audio Bridge (FFmpeg)'}
+                  {activeEngine === 'ffmpeg-remux' && '⚡ Fast Remux Engine (FFmpeg)'}
+                  {activeEngine === 'ffmpeg-transcode' && '🎞️ Universal Codec Engine (FFmpeg)'}
+                </div>
+                {streamingAudioStatus && (
+                  <div style={{ fontSize: '0.68rem', marginTop: '4px', color: streamingAudioStatus.state === 'error' ? '#f87171' : '#34d399' }}>
+                    {streamingAudioStatus.state === 'ready'
+                      ? `Live Buffer: ${streamingAudioStatus.bufferedAheadSec}s ahead (${streamingAudioStatus.message})`
+                      : streamingAudioStatus.message}
+                  </div>
+                )}
+              </div>
+              <div style={{ background: 'rgba(255,255,255,0.04)', padding: '10px', borderRadius: '8px', border: '1px solid rgba(255,255,255,0.07)' }}>
+                <div style={{ color: 'rgba(255,255,255,0.5)', fontSize: '0.68rem', marginBottom: '3px' }}>CONTAINER</div>
+                <div style={{ fontWeight: 600 }}>
+                  {mediaInfo?.container || 'Detected Media'} ({fileObj ? `${(fileObj.size / (1024 * 1024)).toFixed(1)} MB` : 'Stream'})
+                </div>
+              </div>
+            </div>
+
+            {/* Video Streams */}
+            <div>
+              <div style={{ fontSize: '0.7rem', fontWeight: 700, color: 'rgba(255,255,255,0.5)', textTransform: 'uppercase', marginBottom: '6px' }}>
+                Video Streams ({mediaInfo?.videoTracks.length || 0})
+              </div>
+              {mediaInfo && mediaInfo.videoTracks.length > 0 ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                  {mediaInfo.videoTracks.map((vt, i) => (
+                    <div key={i} style={{ background: 'rgba(255,255,255,0.04)', padding: '8px 10px', borderRadius: '8px', fontSize: '0.78rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <div>
+                        <strong>{vt.codec}</strong>
+                        {vt.width && vt.height ? <span style={{ color: 'rgba(255,255,255,0.6)', marginLeft: '8px' }}>{vt.width}×{vt.height}</span> : null}
+                      </div>
+                      <span style={{
+                        fontSize: '0.68rem',
+                        padding: '2px 7px',
+                        borderRadius: '999px',
+                        background: vt.browserSupported ? 'rgba(16,185,129,0.18)' : 'rgba(245,158,11,0.18)',
+                        color: vt.browserSupported ? '#34d399' : '#fbbf24'
+                      }}>
+                        {vt.browserSupported ? 'Native HW' : 'FFmpeg WASM'}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div style={{ fontSize: '0.76rem', color: 'rgba(255,255,255,0.5)' }}>
+                  Standard video stream ({videoRef.current?.videoWidth || '—'}×{videoRef.current?.videoHeight || '—'})
+                </div>
+              )}
+            </div>
+
+            {/* Audio Streams */}
+            <div>
+              <div style={{ fontSize: '0.7rem', fontWeight: 700, color: 'rgba(255,255,255,0.5)', textTransform: 'uppercase', marginBottom: '6px' }}>
+                Audio Streams ({mediaInfo?.audioTracks.length || allAudioTracks.length})
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '5px', maxHeight: '130px', overflowY: 'auto' }}>
+                {(mediaInfo?.audioTracks || []).map((at, i) => (
+                  <div key={i} style={{ background: 'rgba(255,255,255,0.04)', padding: '7px 10px', borderRadius: '8px', fontSize: '0.76rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{at.label}</span>
+                    <span style={{
+                      fontSize: '0.66rem',
+                      padding: '2px 7px',
+                      borderRadius: '999px',
+                      flexShrink: 0,
+                      background: at.browserSupported !== false ? 'rgba(16,185,129,0.18)' : 'rgba(129,140,248,0.2)',
+                      color: at.browserSupported !== false ? '#34d399' : '#a5b4fc'
+                    }}>
+                      {at.browserSupported !== false ? 'Native' : 'FFmpeg Bridge'}
+                    </span>
+                  </div>
+                ))}
+                {(!mediaInfo || mediaInfo.audioTracks.length === 0) && (
+                  <div style={{ fontSize: '0.76rem', color: 'rgba(255,255,255,0.5)' }}>Primary audio stream active</div>
+                )}
+              </div>
+            </div>
+
+            {/* Embedded Subtitles */}
+            {embeddedSubtitles.length > 0 && (
+              <div>
+                <div style={{ fontSize: '0.7rem', fontWeight: 700, color: 'rgba(255,255,255,0.5)', textTransform: 'uppercase', marginBottom: '6px' }}>
+                  Embedded Subtitles ({embeddedSubtitles.length})
+                </div>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                  {embeddedSubtitles.map((sub) => (
+                    <span key={sub.id} style={{ fontSize: '0.72rem', padding: '3px 8px', borderRadius: '6px', background: 'rgba(255,255,255,0.06)', color: 'rgba(255,255,255,0.8)' }}>
+                      {sub.label}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Manual Universal Compatibility Controls (Just in case a quirky file plays silently or with black screen) */}
+            {fileObj && (
+              <div style={{ borderTop: '1px solid rgba(255,255,255,0.1)', paddingTop: '12px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                <div style={{ fontSize: '0.72rem', color: 'rgba(255,255,255,0.55)' }}>
+                  Experiencing missing audio (AC-3/DTS/TrueHD) or black screen (HEVC/DivX/WMV)? Force Universal Codec Engine:
+                </div>
+                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                  <button
+                    onClick={() => {
+                      setShowCodecInfoModal(false);
+                      runUniversalAudioBridge(fileObj, 0, mediaInfo?.audioTracks[0]?.codec, activeLessonSessionRef.current, 'default');
+                    }}
+                    style={{
+                      flex: 1,
+                      padding: '8px 12px',
+                      borderRadius: '8px',
+                      background: 'rgba(99, 102, 241, 0.16)',
+                      border: '1px solid rgba(99, 102, 241, 0.4)',
+                      color: '#a5b4fc',
+                      fontSize: '0.76rem',
+                      fontWeight: 600,
+                      cursor: 'pointer'
+                    }}
+                  >
+                    🎧 Decode Audio to AAC
+                  </button>
+                  <button
+                    onClick={() => {
+                      setShowCodecInfoModal(false);
+                      runUniversalVideoConversion(fileObj, 'remux-audio-aac', activeLessonSessionRef.current);
+                    }}
+                    style={{
+                      flex: 1,
+                      padding: '8px 12px',
+                      borderRadius: '8px',
+                      background: 'rgba(59, 130, 246, 0.16)',
+                      border: '1px solid rgba(59, 130, 246, 0.4)',
+                      color: '#93c5fd',
+                      fontSize: '0.76rem',
+                      fontWeight: 600,
+                      cursor: 'pointer'
+                    }}
+                  >
+                    ⚡ Fast Remux MP4
+                  </button>
+                  <button
+                    onClick={() => {
+                      setShowCodecInfoModal(false);
+                      runUniversalVideoConversion(fileObj, 'full-transcode', activeLessonSessionRef.current);
+                    }}
+                    style={{
+                      flex: 1,
+                      padding: '8px 12px',
+                      borderRadius: '8px',
+                      background: 'rgba(245, 158, 11, 0.16)',
+                      border: '1px solid rgba(245, 158, 11, 0.4)',
+                      color: '#fcd34d',
+                      fontSize: '0.76rem',
+                      fontWeight: 600,
+                      cursor: 'pointer'
+                    }}
+                  >
+                    🎞️ Full H.264 Decode
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Confetti Canvas */}
       {isCompleted && (
@@ -1505,31 +3019,35 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
       {/* Controls Overlay */}
       {showControls && (
-        <div style={{
-          position: 'absolute',
-          bottom: 0,
-          left: 0,
-          right: 0,
-          background: 'linear-gradient(to top, rgba(0,0,0,0.85) 0%, rgba(0,0,0,0.4) 60%, transparent 100%)',
-          padding: '24px 20px 16px 20px',
-          display: 'flex',
-          flexDirection: 'column',
-          gap: '12px',
-          zIndex: 5,
-          transition: 'opacity 0.25s ease',
-          opacity: 1
-        }}>
+        <div
+          className="vp-controls"
+          style={{
+            position: 'absolute',
+            bottom: 0,
+            left: 0,
+            right: 0,
+            background: 'linear-gradient(to top, rgba(6, 7, 13, 0.94) 0%, rgba(6, 7, 13, 0.68) 58%, transparent 100%)',
+            display: 'flex',
+            flexDirection: 'column',
+            zIndex: 5,
+            transition: 'opacity 0.25s ease',
+            opacity: 1
+          }}
+        >
           {/* YouTube-Style Progress Bar with Floating Frame Preview */}
           {(() => {
             const barWidth = progressBarRef.current ? progressBarRef.current.clientWidth : 600;
-            const PREVIEW_WIDTH = 210;
+            const PREVIEW_WIDTH = Math.min(210, Math.max(120, Math.floor(barWidth * 0.65)));
+            const PREVIEW_HEIGHT = Math.round((PREVIEW_WIDTH * 9) / 16);
             const HALF_PREVIEW = PREVIEW_WIDTH / 2;
-            const clampedPreviewX = Math.max(HALF_PREVIEW + 8, Math.min(barWidth - HALF_PREVIEW - 8, hoverX));
+            const clampedPreviewX = barWidth <= PREVIEW_WIDTH + 16
+              ? barWidth / 2
+              : Math.max(HALF_PREVIEW + 8, Math.min(barWidth - HALF_PREVIEW - 8, hoverX));
             const playedPercent = duration > 0 ? Math.min(100, Math.max(0, (currentTimeState / duration) * 100)) : 0;
             const hoverPercent = duration > 0 ? Math.min(100, Math.max(0, (hoverTime / duration) * 100)) : 0;
 
             return (
-              <div style={{ display: 'flex', alignItems: 'center', gap: '14px', width: '100%', position: 'relative' }}>
+              <div className="vp-timeline-row">
                 <span style={{ 
                   fontSize: '0.8rem', 
                   color: '#ffffff', 
@@ -1610,8 +3128,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
                     {/* Video Thumbnail Preview Card */}
                     <div style={{
-                      width: '210px',
-                      height: '118px',
+                      width: `${PREVIEW_WIDTH}px`,
+                      height: `${PREVIEW_HEIGHT}px`,
                       borderRadius: '8px',
                       overflow: 'hidden',
                       background: '#000000',
@@ -1623,12 +3141,28 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                       justifyContent: 'center',
                       transition: 'border-color 0.2s ease'
                     }}>
+                      {/* Zero-flicker Hardware Canvas Buffer */}
+                      <canvas
+                        ref={previewCanvasRef}
+                        width={210}
+                        height={118}
+                        style={{
+                          width: '100%',
+                          height: '100%',
+                          objectFit: 'contain',
+                          display: hasRenderedFrame ? 'block' : 'none',
+                          backgroundColor: '#000000',
+                          pointerEvents: 'none'
+                        }}
+                      />
+
+                      {/* Video element for frame decoding (visible only before first canvas frame) */}
                       <video
                         ref={previewVideoRef}
-                        src={videoSrc || undefined}
+                        src={!isRemoteStream ? (effectiveVideoSrc || undefined) : undefined}
                         muted
                         playsInline
-                        preload="auto"
+                        preload="metadata"
                         onLoadedMetadata={handlePreviewLoadedMetadata}
                         onSeeked={handlePreviewSeeked}
                         onError={handlePreviewError}
@@ -1636,24 +3170,30 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                           width: '100%',
                           height: '100%',
                           objectFit: 'contain',
-                          display: 'block',
+                          display: hasRenderedFrame ? 'none' : 'block',
                           backgroundColor: '#000000',
                           pointerEvents: 'none'
                         }}
                       />
+
+                      {/* Non-intrusive subtle loading indicator in top corner (only if seek takes > 250ms) */}
                       {isPreviewLoading && (
                         <div style={{
                           position: 'absolute',
-                          inset: 0,
+                          top: '6px',
+                          right: '6px',
                           display: 'flex',
                           alignItems: 'center',
                           justifyContent: 'center',
-                          background: 'rgba(0, 0, 0, 0.25)',
-                          backdropFilter: 'blur(1px)'
+                          background: 'rgba(0, 0, 0, 0.65)',
+                          backdropFilter: 'blur(4px)',
+                          padding: '4px',
+                          borderRadius: '50%',
+                          zIndex: 10
                         }}>
                           <div style={{
-                            width: '20px',
-                            height: '20px',
+                            width: '12px',
+                            height: '12px',
                             border: '2px solid rgba(255, 255, 255, 0.25)',
                             borderTopColor: '#ef4444',
                             borderRadius: '50%',
@@ -1707,6 +3247,21 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                     background: 'rgba(255, 255, 255, 0.2)',
                     transition: 'height 0.15s ease'
                   }}>
+                    {/* Buffered Stream Range Bar */}
+                    {bufferedPercent > 0 && (
+                      <div style={{
+                        position: 'absolute',
+                        left: 0,
+                        top: 0,
+                        bottom: 0,
+                        width: `${bufferedPercent}%`,
+                        background: 'rgba(255, 255, 255, 0.28)',
+                        borderRadius: '3px',
+                        pointerEvents: 'none',
+                        transition: 'width 0.25s ease'
+                      }} />
+                    )}
+
                     {/* Ghost Hover Track Bar */}
                     <div style={{
                       position: 'absolute',
@@ -1721,14 +3276,15 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                       pointerEvents: 'none'
                     }} />
 
-                    {/* Played Progress Bar (YouTube Red) */}
+                    {/* Played Progress Bar (Cinema Gradient) */}
                     <div style={{
                       position: 'absolute',
                       left: 0,
                       top: 0,
                       bottom: 0,
                       width: `${playedPercent}%`,
-                      background: '#ef4444',
+                      background: 'linear-gradient(90deg, #6366f1 0%, #ec4899 55%, #ef4444 100%)',
+                      boxShadow: '0 0 10px rgba(239, 68, 68, 0.45)',
                       borderRadius: '3px',
                       zIndex: 2,
                       pointerEvents: 'none'
@@ -1776,24 +3332,56 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   </div>
                 </div>
 
-                <span style={{ 
-                  fontSize: '0.8rem', 
-                  color: 'rgba(255, 255, 255, 0.7)', 
-                  fontVariationSettings: '"tnum" 1', 
-                  minWidth: '45px', 
-                  userSelect: 'none',
-                  fontWeight: 500
-                }}>
-                  {formatTime(duration)}
-                </span>
+                {isLiveStream ? (
+                  <button
+                    onClick={() => {
+                      const v = videoRef.current;
+                      if (!v) return;
+                      if (v.seekable && v.seekable.length > 0) {
+                        v.currentTime = v.seekable.end(v.seekable.length - 1) - 0.5;
+                      }
+                      v.play().catch(() => {});
+                    }}
+                    title="Jump to Live Edge"
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '5px',
+                      background: 'rgba(239, 68, 68, 0.2)',
+                      border: '1px solid rgba(239, 68, 68, 0.55)',
+                      color: '#fca5a5',
+                      borderRadius: '999px',
+                      padding: '2px 9px',
+                      fontSize: '0.72rem',
+                      fontWeight: 700,
+                      letterSpacing: '0.04em',
+                      cursor: 'pointer',
+                      userSelect: 'none'
+                    }}
+                  >
+                    <span style={{ width: '7px', height: '7px', borderRadius: '50%', background: '#ef4444', boxShadow: '0 0 8px #ef4444' }} />
+                    LIVE
+                  </button>
+                ) : (
+                  <span style={{ 
+                    fontSize: '0.8rem', 
+                    color: 'rgba(255, 255, 255, 0.7)', 
+                    fontVariationSettings: '"tnum" 1', 
+                    minWidth: '45px', 
+                    userSelect: 'none',
+                    fontWeight: 500
+                  }}>
+                    {formatTime(duration)}
+                  </span>
+                )}
               </div>
             );
           })()}
 
           {/* Button Toolbar */}
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+          <div className="vp-toolbar">
             {/* Left buttons */}
-            <div style={{ display: 'flex', alignItems: 'center', gap: '14px' }}>
+            <div className="vp-toolbar-left">
               {/* Skip Back 10s */}
               <button 
                 onClick={() => seek(-10)} 
@@ -1817,17 +3405,23 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               {/* Play/Pause */}
               <button 
                 onClick={togglePlay} 
+                title={isPlaying ? 'Pause (Space)' : 'Play (Space)'}
                 style={{
-                  background: 'none',
-                  border: 'none',
+                  background: 'rgba(255, 255, 255, 0.14)',
+                  border: '1px solid rgba(255, 255, 255, 0.18)',
                   color: 'white',
                   cursor: 'pointer',
-                  padding: '4px',
+                  width: '34px',
+                  height: '34px',
+                  borderRadius: '50%',
                   display: 'flex',
-                  alignItems: 'center'
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  transition: 'all 0.15s ease',
+                  boxShadow: '0 2px 10px rgba(0,0,0,0.35)'
                 }}
               >
-                {isPlaying ? <Pause size={20} fill="white" /> : <Play size={20} fill="white" />}
+                {isPlaying ? <Pause size={17} fill="white" /> : <Play size={17} fill="white" style={{ marginLeft: '2px' }} />}
               </button>
 
               {/* Skip Forward 10s */}
@@ -1852,6 +3446,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
               {/* Replay Button */}
               <button 
+                className="vp-hide-mobile"
                 onClick={handleReplay} 
                 title="Replay Video (R)"
                 style={{
@@ -1887,6 +3482,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   {isMuted || volume === 0 ? <VolumeX size={18} /> : <Volume2 size={18} />}
                 </button>
                 <input
+                  className="vp-volume-slider"
                   type="range"
                   min={0}
                   max={1}
@@ -1989,7 +3585,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 {/* Subtitle Popover Menu */}
                 {showSubtitleMenu && (
                   <div
-                    className="player-menu-popover"
+                    className="player-menu-popover vp-popover"
                     onClick={(e) => e.stopPropagation()}
                     style={{
                       position: 'absolute',
@@ -2108,6 +3704,52 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                           </button>
                         );
                       })}
+                      {/* Embedded Container Subtitles (MKV/MP4 SRT/ASS/VTT) */}
+                      {embeddedSubtitles.length > 0 && (
+                        <>
+                          <div style={{
+                            padding: '6px 14px 3px',
+                            fontSize: '0.65rem',
+                            fontWeight: 700,
+                            textTransform: 'uppercase',
+                            color: 'rgba(255,255,255,0.45)',
+                            borderTop: '1px solid rgba(255,255,255,0.08)',
+                            marginTop: '4px'
+                          }}>
+                            Embedded in Container {isExtractingSubtitle ? '(Extracting...)' : ''}
+                          </div>
+                          {embeddedSubtitles.map((sub) => (
+                            <button
+                              key={sub.id}
+                              onClick={() => handleExtractEmbeddedSubtitle(sub)}
+                              disabled={isExtractingSubtitle}
+                              style={{
+                                width: '100%',
+                                padding: '7px 14px',
+                                background: 'none',
+                                border: 'none',
+                                color: sub.textBased ? 'rgba(255,255,255,0.85)' : 'rgba(255,255,255,0.4)',
+                                fontSize: '0.76rem',
+                                textAlign: 'left',
+                                cursor: isExtractingSubtitle ? 'wait' : 'pointer',
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                transition: 'background 0.15s'
+                              }}
+                              onMouseEnter={(e) => e.currentTarget.style.backgroundColor = 'rgba(255,255,255,0.06)'}
+                              onMouseLeave={(e) => e.currentTarget.style.backgroundColor = 'transparent'}
+                            >
+                              <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '150px' }}>
+                                {sub.label}
+                              </span>
+                              <span style={{ fontSize: '0.6rem', padding: '1px 5px', borderRadius: '3px', background: 'rgba(99,102,241,0.2)', color: '#a5b4fc' }}>
+                                {sub.textBased ? 'Extract' : 'Bitmap'}
+                              </span>
+                            </button>
+                          ))}
+                        </>
+                      )}
                     </div>
 
                     {/* Load Custom Subtitle File */}
@@ -2142,7 +3784,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                         }}
                       >
                         <Upload size={12} />
-                        <span>Load Subtitle File (.vtt, .srt)...</span>
+                        <span>Load Subtitle (.vtt, .srt, .ass, .ssa)...</span>
                       </button>
                     </div>
                   </div>
@@ -2151,111 +3793,86 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
               {/* Quick Bookmark Trigger */}
               <button
+                className="vp-pill-btn"
                 onClick={handleBookmarkCurrent}
                 title="Bookmark current timestamp"
                 style={{
-                  background: 'none',
-                  border: 'none',
-                  color: 'rgba(255,255,255,0.8)',
+                  color: 'rgba(255,255,255,0.86)',
                   cursor: 'pointer',
                   display: 'flex',
                   alignItems: 'center',
-                  gap: '4px',
-                  fontSize: '0.8rem',
-                  padding: '4px 8px',
-                  borderRadius: '4px',
-                  transition: 'background 0.2s'
-                }}
-                onMouseEnter={(e) => {
-                  e.currentTarget.style.backgroundColor = 'rgba(255,255,255,0.1)';
-                  e.currentTarget.style.color = 'white';
-                }}
-                onMouseLeave={(e) => {
-                  e.currentTarget.style.backgroundColor = 'transparent';
-                  e.currentTarget.style.color = 'rgba(255,255,255,0.8)';
+                  gap: '5px',
+                  fontSize: '0.78rem',
+                  fontWeight: 500,
+                  padding: '0 9px'
                 }}
               >
                 <Bookmark size={14} />
-                <span>Bookmark</span>
+                <span className="vp-btn-text">Bookmark</span>
               </button>
 
-              {/* Mark as Completed Button inside VideoPlayer */}
-              {onToggleCompleted && (
+              {/* Mark as Completed Button inside VideoPlayer (shown in Fullscreen to avoid duplicating top bar) */}
+              {onToggleCompleted && isFullscreen && (
                 <button
+                  className="vp-pill-btn"
                   onClick={onToggleCompleted}
                   title={isLessonCompleted ? "Mark lesson as incomplete" : "Mark lesson as completed"}
                   style={{
-                    background: isLessonCompleted ? 'rgba(16, 185, 129, 0.2)' : 'none',
-                    border: isLessonCompleted ? '1px solid rgba(16, 185, 129, 0.4)' : '1px solid transparent',
-                    color: isLessonCompleted ? '#34d399' : 'rgba(255,255,255,0.85)',
+                    background: isLessonCompleted ? 'rgba(16, 185, 129, 0.2)' : 'rgba(255, 255, 255, 0.06)',
+                    border: isLessonCompleted ? '1px solid rgba(16, 185, 129, 0.45)' : '1px solid rgba(255, 255, 255, 0.08)',
+                    color: isLessonCompleted ? '#34d399' : 'rgba(255,255,255,0.88)',
                     cursor: 'pointer',
                     display: 'flex',
                     alignItems: 'center',
                     gap: '5px',
-                    fontSize: '0.8rem',
-                    fontWeight: isLessonCompleted ? 600 : 500,
-                    padding: '4px 8px',
-                    borderRadius: '4px',
-                    transition: 'all 0.2s'
-                  }}
-                  onMouseEnter={(e) => {
-                    e.currentTarget.style.backgroundColor = isLessonCompleted ? 'rgba(16, 185, 129, 0.3)' : 'rgba(255,255,255,0.1)';
-                    e.currentTarget.style.color = isLessonCompleted ? '#6ee7b7' : 'white';
-                  }}
-                  onMouseLeave={(e) => {
-                    e.currentTarget.style.backgroundColor = isLessonCompleted ? 'rgba(16, 185, 129, 0.2)' : 'transparent';
-                    e.currentTarget.style.color = isLessonCompleted ? '#34d399' : 'rgba(255,255,255,0.85)';
+                    fontSize: '0.78rem',
+                    fontWeight: 600,
+                    padding: '0 10px'
                   }}
                 >
                   <CheckCircle2 size={14} />
-                  <span>{isLessonCompleted ? 'Completed' : 'Mark as Completed'}</span>
+                  <span className="vp-btn-text">{isLessonCompleted ? 'Completed' : 'Complete'}</span>
                 </button>
               )}
             </div>
 
-            {/* Title display */}
-            <span style={{
-              fontSize: '0.82rem',
-              color: 'rgba(255,255,255,0.7)',
-              maxWidth: '30%',
-              whiteSpace: 'nowrap',
-              overflow: 'hidden',
-              textOverflow: 'ellipsis'
-            }}>
-              {lessonName}
-            </span>
+            {/* Centered Title Pill */}
+            <div className="vp-title-wrap">
+              <span className="vp-title" title={lessonName}>
+                {lessonName}
+              </span>
+            </div>
 
             {/* Right buttons */}
-            <div style={{ display: 'flex', alignItems: 'center', gap: '14px', position: 'relative' }}>
+            <div className="vp-toolbar-right" style={{ position: 'relative' }}>
               {/* Audio Track Selector */}
               <div style={{ position: 'relative' }}>
                 <button
-                  className="player-menu-trigger"
+                  className="player-menu-trigger vp-pill-btn"
                   onClick={(e) => {
                     e.stopPropagation();
                     setShowSpeedMenu(false);
+                    setShowCastMenu(false);
+                    setShowQualityMenu(false);
+                    setShowSubtitleMenu(false);
                     setShowAudioMenu(!showAudioMenu);
                   }}
                   title="Audio Track (A)"
                   style={{
-                    background: 'none',
-                    border: 'none',
-                    color: selectedAudioTrackId !== 'default' ? 'var(--color-primary)' : 'rgba(255,255,255,0.85)',
+                    background: selectedAudioTrackId !== 'default' ? 'rgba(99, 102, 241, 0.2)' : 'rgba(255, 255, 255, 0.06)',
+                    border: selectedAudioTrackId !== 'default' ? '1px solid rgba(99, 102, 241, 0.45)' : '1px solid rgba(255, 255, 255, 0.08)',
+                    color: selectedAudioTrackId !== 'default' ? '#a5b4fc' : 'rgba(255,255,255,0.9)',
                     cursor: 'pointer',
                     display: 'flex',
                     alignItems: 'center',
                     gap: '5px',
-                    fontSize: '0.82rem',
+                    fontSize: '0.78rem',
                     fontWeight: 600,
-                    padding: '4px 8px',
-                    borderRadius: '4px',
-                    transition: 'all var(--transition-fast)'
+                    padding: '0 9px'
                   }}
-                  onMouseEnter={(e) => e.currentTarget.style.backgroundColor = 'rgba(255,255,255,0.1)'}
-                  onMouseLeave={(e) => e.currentTarget.style.backgroundColor = 'transparent'}
                 >
-                  <Headphones size={16} />
-                  <span style={{ fontSize: '0.78rem' }}>
+                  <Headphones size={15} />
+                  <span className="vp-btn-text" style={{ fontSize: '0.76rem' }}>
                     {selectedAudioTrackId === 'default'
                       ? 'Audio'
                       : (activeAudioTrack.language?.toUpperCase() || 'ALT')}
@@ -2265,7 +3882,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 {/* Audio Track Popover Menu */}
                 {showAudioMenu && (
                   <div
-                    className="player-menu-popover"
+                    className="player-menu-popover vp-popover"
                     onClick={(e) => e.stopPropagation()}
                     style={{
                       position: 'absolute',
@@ -2506,39 +4123,171 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 )}
               </div>
 
+              {/* Adaptive Quality Selector (HLS / MPEG-DASH) */}
+              {qualityLevels.length > 0 && (
+                <div style={{ position: 'relative' }}>
+                  <button
+                    className="player-menu-trigger vp-pill-btn"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setShowAudioMenu(false);
+                      setShowSpeedMenu(false);
+                      setShowSubtitleMenu(false);
+                      setShowCastMenu(false);
+                      setShowQualityMenu(prev => !prev);
+                    }}
+                    title="Stream Quality / Resolution"
+                    style={{
+                      background: selectedQualityIndex !== -1 ? 'rgba(99, 102, 241, 0.2)' : 'rgba(255, 255, 255, 0.06)',
+                      border: selectedQualityIndex !== -1 ? '1px solid rgba(99, 102, 241, 0.45)' : '1px solid rgba(255, 255, 255, 0.08)',
+                      color: selectedQualityIndex !== -1 ? '#a5b4fc' : 'rgba(255,255,255,0.9)',
+                      cursor: 'pointer',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '5px',
+                      fontSize: '0.76rem',
+                      fontWeight: 600,
+                      padding: '0 9px'
+                    }}
+                  >
+                    <Sliders size={14} />
+                    <span>
+                      {selectedQualityIndex === -1
+                        ? (currentAutoQualityLabel ? `Auto (${currentAutoQualityLabel})` : 'Auto')
+                        : (qualityLevels.find(q => q.index === selectedQualityIndex)?.height
+                            ? `${qualityLevels.find(q => q.index === selectedQualityIndex)?.height}p`
+                            : 'HD')}
+                    </span>
+                  </button>
+
+                  {showQualityMenu && (
+                    <div
+                      className="player-menu-popover vp-popover"
+                      onClick={(e) => e.stopPropagation()}
+                      style={{
+                        position: 'absolute',
+                        bottom: '36px',
+                        right: 0,
+                        backgroundColor: 'rgba(20, 20, 25, 0.96)',
+                        border: '1px solid rgba(255,255,255,0.12)',
+                        borderRadius: '8px',
+                        padding: '6px',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '2px',
+                        minWidth: '160px',
+                        maxHeight: '220px',
+                        overflowY: 'auto',
+                        zIndex: 30,
+                        boxShadow: '0 8px 24px rgba(0,0,0,0.6)',
+                        backdropFilter: 'blur(12px)'
+                      }}
+                    >
+                      <div style={{ fontSize: '0.7rem', padding: '4px 8px', color: 'rgba(255,255,255,0.45)', borderBottom: '1px solid rgba(255,255,255,0.08)', display: 'flex', alignItems: 'center', gap: '5px' }}>
+                        <Radio size={11} color="#818cf8" />
+                        <span>Stream Quality</span>
+                      </div>
+                      <button
+                        onClick={() => {
+                          setSelectedQualityIndex(-1);
+                          if (hlsRef.current) hlsRef.current.currentLevel = -1;
+                          if (dashPlayerRef.current) {
+                            dashPlayerRef.current.updateSettings({ streaming: { abr: { autoSwitchBitrate: { video: true } } } });
+                          }
+                          setShowQualityMenu(false);
+                          setResumeNotice('Quality: Auto (Adaptive)');
+                          setTimeout(() => setResumeNotice(''), 2500);
+                        }}
+                        style={{
+                          background: selectedQualityIndex === -1 ? 'rgba(99, 102, 241, 0.16)' : 'none',
+                          border: 'none',
+                          color: selectedQualityIndex === -1 ? '#a5b4fc' : 'white',
+                          cursor: 'pointer',
+                          padding: '6px 8px',
+                          fontSize: '0.76rem',
+                          textAlign: 'left',
+                          borderRadius: '5px',
+                          fontWeight: selectedQualityIndex === -1 ? 600 : 400,
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center'
+                        }}
+                      >
+                        <span>Auto {currentAutoQualityLabel ? `(${currentAutoQualityLabel})` : ''}</span>
+                        {selectedQualityIndex === -1 && <Check size={13} />}
+                      </button>
+                      {qualityLevels.map((lvl) => (
+                        <button
+                          key={lvl.index}
+                          onClick={() => {
+                            setSelectedQualityIndex(lvl.index);
+                            if (hlsRef.current) hlsRef.current.currentLevel = lvl.index;
+                            if (dashPlayerRef.current) {
+                              dashPlayerRef.current.updateSettings({ streaming: { abr: { autoSwitchBitrate: { video: false } } } });
+                              dashPlayerRef.current.setRepresentationForTypeByIndex('video', lvl.index, true);
+                            }
+                            setShowQualityMenu(false);
+                            setResumeNotice(`Quality: ${lvl.label}`);
+                            setTimeout(() => setResumeNotice(''), 2500);
+                          }}
+                          style={{
+                            background: selectedQualityIndex === lvl.index ? 'rgba(99, 102, 241, 0.16)' : 'none',
+                            border: 'none',
+                            color: selectedQualityIndex === lvl.index ? '#a5b4fc' : 'white',
+                            cursor: 'pointer',
+                            padding: '6px 8px',
+                            fontSize: '0.76rem',
+                            textAlign: 'left',
+                            borderRadius: '5px',
+                            fontWeight: selectedQualityIndex === lvl.index ? 600 : 400,
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            alignItems: 'center'
+                          }}
+                        >
+                          <span>{lvl.label}</span>
+                          {selectedQualityIndex === lvl.index && <Check size={13} />}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* Playback speed trigger */}
               <div style={{ position: 'relative' }}>
                 <button
-                  className="player-menu-trigger"
+                  className="player-menu-trigger vp-pill-btn"
                   onClick={(e) => {
                     e.stopPropagation();
                     setShowAudioMenu(false);
+                    setShowCastMenu(false);
+                    setShowQualityMenu(false);
+                    setShowSubtitleMenu(false);
                     setShowSpeedMenu(!showSpeedMenu);
                   }}
+                  title="Playback Speed"
                   style={{
-                    background: 'none',
-                    border: 'none',
-                    color: 'white',
+                    color: playbackRate !== 1 ? '#a5b4fc' : 'rgba(255,255,255,0.9)',
+                    background: playbackRate !== 1 ? 'rgba(99, 102, 241, 0.2)' : 'rgba(255, 255, 255, 0.06)',
+                    border: playbackRate !== 1 ? '1px solid rgba(99, 102, 241, 0.45)' : '1px solid rgba(255, 255, 255, 0.08)',
                     cursor: 'pointer',
                     display: 'flex',
                     alignItems: 'center',
                     gap: '4px',
-                    fontSize: '0.82rem',
+                    fontSize: '0.76rem',
                     fontWeight: 600,
-                    padding: '4px 8px',
-                    borderRadius: '4px'
+                    padding: '0 9px'
                   }}
-                  onMouseEnter={(e) => e.currentTarget.style.backgroundColor = 'rgba(255,255,255,0.1)'}
-                  onMouseLeave={(e) => e.currentTarget.style.backgroundColor = 'transparent'}
                 >
-                  <Settings size={15} />
+                  <Settings size={14} />
                   <span>{playbackRate}x</span>
                 </button>
 
                 {/* Speed Popover Menu */}
                 {showSpeedMenu && (
                   <div
-                    className="player-menu-popover"
+                    className="player-menu-popover vp-popover"
                     onClick={(e) => e.stopPropagation()}
                     style={{
                       position: 'absolute',
@@ -2585,20 +4334,189 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 )}
               </div>
 
-              {/* Fullscreen Button */}
-              <button 
-                onClick={toggleFullscreen}
+              {/* Cast / Screencast / Second-Screen / PiP Menu */}
+              <div style={{ position: 'relative' }}>
+                <button
+                  className="player-menu-trigger vp-pill-btn"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setShowAudioMenu(false);
+                    setShowSpeedMenu(false);
+                    setShowSubtitleMenu(false);
+                    setShowQualityMenu(false);
+                    setShowCastMenu(prev => !prev);
+                  }}
+                  title="Cast to TV / Second Screen / Picture-in-Picture (P)"
+                  style={{
+                    background: (isInPiP || isSecondScreenOpen) ? 'rgba(6, 182, 212, 0.2)' : 'rgba(255, 255, 255, 0.06)',
+                    border: (isInPiP || isSecondScreenOpen) ? '1px solid rgba(6, 182, 212, 0.45)' : '1px solid rgba(255, 255, 255, 0.08)',
+                    color: (isInPiP || isSecondScreenOpen) ? '#67e8f9' : 'rgba(255,255,255,0.9)',
+                    cursor: 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '5px',
+                    fontSize: '0.76rem',
+                    fontWeight: 600,
+                    padding: '0 9px'
+                  }}
+                >
+                  <Cast size={14} />
+                  <span className="vp-btn-text">Cast</span>
+                </button>
+
+                {showCastMenu && (
+                  <div
+                    className="player-menu-popover vp-popover"
+                    onClick={(e) => e.stopPropagation()}
+                    style={{
+                      position: 'absolute',
+                      bottom: '36px',
+                      right: 0,
+                      backgroundColor: 'rgba(18, 19, 28, 0.97)',
+                      border: '1px solid rgba(255,255,255,0.14)',
+                      borderRadius: '10px',
+                      padding: '8px',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '4px',
+                      width: '260px',
+                      zIndex: 35,
+                      boxShadow: '0 10px 30px rgba(0,0,0,0.65)',
+                      backdropFilter: 'blur(14px)'
+                    }}
+                  >
+                    <div style={{ fontSize: '0.7rem', fontWeight: 700, padding: '4px 8px 6px', color: 'rgba(255,255,255,0.55)', borderBottom: '1px solid rgba(255,255,255,0.08)', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                      <Cast size={12} color="#22d3ee" />
+                      <span>Cast & Screencast Display</span>
+                    </div>
+
+                    <button
+                      onClick={handleWirelessCast}
+                      style={{
+                        background: 'none',
+                        border: 'none',
+                        color: '#ffffff',
+                        cursor: 'pointer',
+                        padding: '8px 10px',
+                        borderRadius: '6px',
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '10px',
+                        textAlign: 'left',
+                        transition: 'background 0.15s'
+                      }}
+                      onMouseEnter={(e) => e.currentTarget.style.backgroundColor = 'rgba(255,255,255,0.08)'}
+                      onMouseLeave={(e) => e.currentTarget.style.backgroundColor = 'transparent'}
+                    >
+                      <Tv size={16} color="#22d3ee" style={{ flexShrink: 0 }} />
+                      <div>
+                        <div style={{ fontSize: '0.78rem', fontWeight: 600 }}>Cast to TV / Chromecast / AirPlay</div>
+                        <div style={{ fontSize: '0.66rem', color: 'rgba(255,255,255,0.55)' }}>Wireless Smart TV & Cast devices</div>
+                      </div>
+                    </button>
+
+                    <button
+                      onClick={handleToggleSecondScreen}
+                      style={{
+                        background: isSecondScreenOpen ? 'rgba(6, 182, 212, 0.14)' : 'none',
+                        border: 'none',
+                        color: isSecondScreenOpen ? '#67e8f9' : '#ffffff',
+                        cursor: 'pointer',
+                        padding: '8px 10px',
+                        borderRadius: '6px',
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '10px',
+                        textAlign: 'left',
+                        transition: 'background 0.15s'
+                      }}
+                      onMouseEnter={(e) => e.currentTarget.style.backgroundColor = 'rgba(255,255,255,0.08)'}
+                      onMouseLeave={(e) => e.currentTarget.style.backgroundColor = isSecondScreenOpen ? 'rgba(6, 182, 212, 0.14)' : 'transparent'}
+                    >
+                      <MonitorUp size={16} color="#818cf8" style={{ flexShrink: 0 }} />
+                      <div>
+                        <div style={{ fontSize: '0.78rem', fontWeight: 600 }}>
+                          {isSecondScreenOpen ? 'Close Second-Screen Window' : 'Second-Screen TV / Projector'}
+                        </div>
+                        <div style={{ fontSize: '0.66rem', color: 'rgba(255,255,255,0.55)' }}>Cinema pop-out for HDMI / Miracast / Local MKV</div>
+                      </div>
+                    </button>
+
+                    <button
+                      onClick={handleTogglePiP}
+                      style={{
+                        background: isInPiP ? 'rgba(99, 102, 241, 0.16)' : 'none',
+                        border: 'none',
+                        color: isInPiP ? '#a5b4fc' : '#ffffff',
+                        cursor: 'pointer',
+                        padding: '8px 10px',
+                        borderRadius: '6px',
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '10px',
+                        textAlign: 'left',
+                        transition: 'background 0.15s'
+                      }}
+                      onMouseEnter={(e) => e.currentTarget.style.backgroundColor = 'rgba(255,255,255,0.08)'}
+                      onMouseLeave={(e) => e.currentTarget.style.backgroundColor = isInPiP ? 'rgba(99, 102, 241, 0.16)' : 'transparent'}
+                    >
+                      <PictureInPicture2 size={16} color="#a78bfa" style={{ flexShrink: 0 }} />
+                      <div>
+                        <div style={{ fontSize: '0.78rem', fontWeight: 600 }}>
+                          {isInPiP ? 'Exit Picture-in-Picture' : 'Picture-in-Picture (P)'}
+                        </div>
+                        <div style={{ fontSize: '0.66rem', color: 'rgba(255,255,255,0.55)' }}>Float video over any app or monitor</div>
+                      </div>
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {/* VLC-Style Codec Information Button */}
+              <button
+                className="vp-pill-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setShowAudioMenu(false);
+                  setShowSpeedMenu(false);
+                  setShowSubtitleMenu(false);
+                  setShowCastMenu(false);
+                  setShowCodecInfoModal(true);
+                }}
+                title="Media & Codec Information (I) — Switch Codec Engine"
                 style={{
-                  background: 'none',
-                  border: 'none',
-                  color: 'white',
+                  background: activeEngine !== 'native' ? 'rgba(99, 102, 241, 0.2)' : 'rgba(255, 255, 255, 0.06)',
+                  border: activeEngine !== 'native' ? '1px solid rgba(99, 102, 241, 0.45)' : '1px solid rgba(255, 255, 255, 0.08)',
+                  color: activeEngine !== 'native' ? '#a5b4fc' : 'rgba(255,255,255,0.9)',
                   cursor: 'pointer',
-                  padding: '4px',
                   display: 'flex',
-                  alignItems: 'center'
+                  alignItems: 'center',
+                  gap: '5px',
+                  fontSize: '0.76rem',
+                  fontWeight: 600,
+                  padding: '0 9px'
                 }}
               >
-                {isFullscreen ? <Minimize size={18} /> : <Maximize size={18} />}
+                <Info size={14} />
+                <span className="vp-btn-text">Codec</span>
+              </button>
+
+              {/* Fullscreen Button */}
+              <button 
+                className="vp-pill-btn"
+                onClick={toggleFullscreen}
+                title={isFullscreen ? 'Exit Fullscreen (F)' : 'Fullscreen (F)'}
+                style={{
+                  color: 'white',
+                  cursor: 'pointer',
+                  width: '32px',
+                  padding: 0,
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center'
+                }}
+              >
+                {isFullscreen ? <Minimize size={16} /> : <Maximize size={16} />}
               </button>
             </div>
           </div>

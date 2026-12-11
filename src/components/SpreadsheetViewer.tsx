@@ -1,10 +1,10 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import * as XLSX from 'xlsx';
 import { 
   Download, Search, RefreshCw, 
   CheckCircle2, AlertTriangle, Layers, FileSpreadsheet
 } from 'lucide-react';
 import type { CourseFile } from '../utils/fileSystem';
+import { parseSpreadsheetFile, rowsToCsv, type ParsedWorkbook } from '../utils/spreadsheetParser';
 
 interface SpreadsheetViewerProps {
   lesson: CourseFile;
@@ -21,7 +21,7 @@ export const SpreadsheetViewer: React.FC<SpreadsheetViewerProps> = ({
 }) => {
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
-  const [workbook, setWorkbook] = useState<XLSX.WorkBook | null>(null);
+  const [workbook, setWorkbook] = useState<ParsedWorkbook | null>(null);
   const [sheetNames, setSheetNames] = useState<string[]>([]);
   const [activeSheetName, setActiveSheetName] = useState<string>('');
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -44,18 +44,13 @@ export const SpreadsheetViewer: React.FC<SpreadsheetViewerProps> = ({
       setActiveSheetName('');
 
       try {
-        const buffer = await fileObj.arrayBuffer();
+        const wb = await parseSpreadsheetFile(fileObj);
         if (isCancelled) return;
-
-        const wb = XLSX.read(buffer, { type: 'array', cellDates: true });
-        if (wb.SheetNames.length === 0) {
-          throw new Error('Spreadsheet contains no worksheets.');
-        }
 
         if (!isCancelled) {
           setWorkbook(wb);
-          setSheetNames(wb.SheetNames);
-          setActiveSheetName(wb.SheetNames[0]);
+          setSheetNames(wb.sheetNames);
+          setActiveSheetName(wb.sheetNames[0]);
         }
       } catch (err: any) {
         if (!isCancelled) {
@@ -79,11 +74,7 @@ export const SpreadsheetViewer: React.FC<SpreadsheetViewerProps> = ({
   // Convert active sheet to 2D array matrix
   const sheetData = useMemo(() => {
     if (!workbook || !activeSheetName) return [];
-    const sheet = workbook.Sheets[activeSheetName];
-    if (!sheet) return [];
-    
-    const rows = XLSX.utils.sheet_to_json<any[]>(sheet, { header: 1, raw: false, defval: '' });
-    return rows;
+    return workbook.sheets.get(activeSheetName) || [];
   }, [workbook, activeSheetName]);
 
   // Filter rows based on search query
@@ -126,8 +117,8 @@ export const SpreadsheetViewer: React.FC<SpreadsheetViewerProps> = ({
 
   const handleExportCsv = () => {
     if (!workbook || !activeSheetName) return;
-    const sheet = workbook.Sheets[activeSheetName];
-    const csv = XLSX.utils.sheet_to_csv(sheet);
+    const rows = workbook.sheets.get(activeSheetName) || [];
+    const csv = rowsToCsv(rows);
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');

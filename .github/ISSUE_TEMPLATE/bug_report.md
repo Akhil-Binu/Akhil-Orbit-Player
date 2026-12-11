@@ -1,30 +1,31 @@
 ---
 name: Bug Report
-about: Create a report to help us improve Orbit Media Player
+about: Create a report to help us fix a defect or playback issue in Orbit Player
 title: '[BUG] '
-labels: bug
+labels: ['bug', 'triage']
 assignees: ''
 ---
 
-**Describe the Bug**
-A clear and concise description of what the bug is.
+## Description
+A clear and concise summary of what the bug is.
 
-**Steps to Reproduce**
-Steps to reproduce the behavior:
-1. Go to '...'
-2. Perform action '...'
-3. See error
+## Reproduction Steps
+1. Open Orbit Player (`https://akhil-orbit-player.vercel.app/` or local `npm run dev`)
+2. Select course directory or open file: `...`
+3. Click on lecture / media track: `...`
+4. Observe the error or unexpected behavior: `...`
 
-**Expected Behavior**
-A clear and concise description of what you expected to happen.
+## Expected Behavior
+What you expected to happen instead.
 
-**Screenshots / Logs**
-If applicable, add screenshots or console output to help explain your problem.
+## Environment Details
+- **OS**: [e.g., Windows 11, macOS Sequoia, Ubuntu 24.04]
+- **Browser**: [e.g., Chrome 130, Edge 130, Firefox 132, Brave]
+- **File Format Involved**: [e.g., MKV with EAC3 audio, MP4 with AAC, PDF, DOCX, ZIP]
+- **Orbit Player Version**: [e.g., v1.1.4]
 
-**Environment (please complete the following information):**
- - OS: [e.g. Ubuntu 22.04, Windows 11, macOS]
- - Browser / Runtime: [e.g. Chrome 120, Node 20, Python 3.12]
- - Version: [e.g. 1.0.0]
+## Screenshots / Console Output
+If applicable, add screenshots or paste relevant DevTools console warnings/errors to explain the problem.
 
-**Additional Context**
-Add any other context about the problem here.
+## Additional Context
+Add any other context about the problem here (e.g., file size, audio channel count, specific codec info).

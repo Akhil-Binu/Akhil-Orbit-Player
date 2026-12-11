@@ -23,7 +23,7 @@ export const DocxViewer: React.FC<DocxViewerProps> = ({
   const containerRef = useRef<HTMLDivElement>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
-  const [fallbackHtml, setFallbackHtml] = useState<string | null>(null);
+  const [fallbackBlocks, setFallbackBlocks] = useState<{ isHeading: boolean; text: string }[] | null>(null);
   const [isLegacyDoc, setIsLegacyDoc] = useState<boolean>(false);
   const [zoom, setZoom] = useState<number>(100);
   const [themeMode, setThemeMode] = useState<'light' | 'dark'>('light');
@@ -34,10 +34,10 @@ export const DocxViewer: React.FC<DocxViewerProps> = ({
     const renderDocument = async () => {
       setLoading(true);
       setError(null);
-      setFallbackHtml(null);
+      setFallbackBlocks(null);
       setIsLegacyDoc(false);
       if (containerRef.current) {
-        containerRef.current.innerHTML = '';
+        containerRef.current.textContent = '';
       }
 
       try {
@@ -76,7 +76,7 @@ export const DocxViewer: React.FC<DocxViewerProps> = ({
               const xmlDoc = parser.parseFromString(xmlText, 'text/xml');
               
               const paragraphs = xmlDoc.getElementsByTagName('w:p');
-              const htmlParts: string[] = [];
+              const blocks: { isHeading: boolean; text: string }[] = [];
 
               for (let i = 0; i < paragraphs.length; i++) {
                 const p = paragraphs[i];
@@ -87,17 +87,13 @@ export const DocxViewer: React.FC<DocxViewerProps> = ({
                 }
 
                 if (pText.trim()) {
-                  const isHeading = p.getElementsByTagName('w:pStyle')[0]?.getAttribute('w:val')?.toLowerCase().includes('heading');
-                  if (isHeading) {
-                    htmlParts.push(`<h2 style="color: #6366f1; margin-top: 24px; margin-bottom: 12px; font-size: 1.35rem; font-weight: 700;">${pText}</h2>`);
-                  } else {
-                    htmlParts.push(`<p style="color: #334155; font-size: 1rem; line-height: 1.7; margin-bottom: 14px;">${pText}</p>`);
-                  }
+                  const isHeading = Boolean(p.getElementsByTagName('w:pStyle')[0]?.getAttribute('w:val')?.toLowerCase().includes('heading'));
+                  blocks.push({ isHeading, text: pText });
                 }
               }
 
-              if (htmlParts.length > 0) {
-                setFallbackHtml(htmlParts.join(''));
+              if (blocks.length > 0) {
+                setFallbackBlocks(blocks);
                 renderedSuccessfully = true;
               }
             }
@@ -130,12 +126,10 @@ export const DocxViewer: React.FC<DocxViewerProps> = ({
               .filter(p => p.length > 25 && !p.includes('Microsoft Word') && !p.includes('Normal.dotm') && !p.includes('CompObj'));
 
             if (paragraphs.length > 0) {
-              const html = paragraphs
-                .map(p => `<p style="color: #334155; font-size: 1rem; line-height: 1.7; margin-bottom: 14px;">${p}</p>`)
-                .join('');
+              const blocks = paragraphs.map(p => ({ isHeading: false, text: p }));
               
               if (!isCancelled) {
-                setFallbackHtml(html);
+                setFallbackBlocks(blocks);
                 setIsLegacyDoc(true);
                 renderedSuccessfully = true;
               }
@@ -399,7 +393,7 @@ export const DocxViewer: React.FC<DocxViewerProps> = ({
             <RefreshCw size={28} className="spin" style={{ color: 'var(--color-primary)' }} />
             <span style={{ fontSize: '0.9rem' }}>Reading document...</span>
           </div>
-        ) : error && !fallbackHtml ? (
+        ) : error && !fallbackBlocks ? (
           <div style={{
             padding: '40px',
             textAlign: 'center',
@@ -432,7 +426,7 @@ export const DocxViewer: React.FC<DocxViewerProps> = ({
               Download Document File
             </button>
           </div>
-        ) : fallbackHtml ? (
+        ) : fallbackBlocks ? (
           <div 
             style={{
               transform: `scale(${zoom / 100})`,
@@ -446,8 +440,19 @@ export const DocxViewer: React.FC<DocxViewerProps> = ({
               boxShadow: '0 8px 30px rgba(0,0,0,0.5)',
               filter: themeMode === 'dark' ? 'invert(0.9) hue-rotate(180deg)' : 'none'
             }}
-            dangerouslySetInnerHTML={{ __html: fallbackHtml }}
-          />
+          >
+            {fallbackBlocks.map((block, idx) =>
+              block.isHeading ? (
+                <h2 key={idx} style={{ color: '#6366f1', marginTop: '24px', marginBottom: '12px', fontSize: '1.35rem', fontWeight: 700 }}>
+                  {block.text}
+                </h2>
+              ) : (
+                <p key={idx} style={{ color: '#334155', fontSize: '1rem', lineHeight: 1.7, marginBottom: '14px' }}>
+                  {block.text}
+                </p>
+              )
+            )}
+          </div>
         ) : (
           <div 
             style={{

@@ -167,12 +167,29 @@ function buildCourseDataFromManifest(
   // Single-file cache to prevent re-decrypting when multiple components request the active file
   let cachedActiveFile: { path: string; file: File } | null = null;
 
+  const DANGEROUS_SEGMENTS = new Set(['..', '.', '__proto__', 'constructor', 'prototype']);
+
   manifest.files.forEach(meta => {
+    if (!meta || typeof meta.path !== 'string' || typeof meta.name !== 'string') return;
+    if (
+      typeof meta.offset !== 'number' ||
+      typeof meta.cipherLength !== 'number' ||
+      meta.offset < 26 ||
+      meta.cipherLength < 16 ||
+      meta.offset + meta.cipherLength > orbitFile.size
+    ) {
+      return;
+    }
+
     const rawPath = meta.path.replace(/\\/g, '/');
-    let parts = rawPath.split('/').filter(Boolean);
+    let parts = rawPath.split('/').filter(seg => Boolean(seg) && !DANGEROUS_SEGMENTS.has(seg));
+    if (parts.length === 0) return;
     if (parts.length > 1 && parts[0] === rootDirName) {
       parts = parts.slice(1);
     }
+
+    const safeFileName = parts[parts.length - 1] || meta.name.replace(/[\\/]/g, '_');
+    const safePath = parts.join('/');
 
     let currentFolder = rootFolder;
     for (let i = 0; i < parts.length - 1; i++) {
@@ -191,12 +208,12 @@ function buildCourseDataFromManifest(
     }
 
     const courseFile: CourseFile = {
-      name: meta.name,
-      path: meta.path,
-      type: getFileType(meta.name),
+      name: safeFileName,
+      path: safePath,
+      type: getFileType(safeFileName),
       size: meta.size,
       getFile: async () => {
-        if (cachedActiveFile && cachedActiveFile.path === meta.path) {
+        if (cachedActiveFile && cachedActiveFile.path === safePath) {
           return cachedActiveFile.file;
         }
 
@@ -210,9 +227,9 @@ function buildCourseDataFromManifest(
           encryptedBuffer
         );
 
-        const mime = meta.mimeType || getMimeType(meta.name);
-        const file = new File([decryptedBuffer], meta.name, { type: mime });
-        cachedActiveFile = { path: meta.path, file };
+        const mime = meta.mimeType || getMimeType(safeFileName);
+        const file = new File([decryptedBuffer], safeFileName, { type: mime });
+        cachedActiveFile = { path: safePath, file };
         return file;
       }
     };
@@ -433,11 +450,18 @@ export async function importEncryptedOrbitCourse(
     const manifestIv = new Uint8Array(trailerBuffer, 0, 12);
     const manifestCipherLength = new DataView(trailerBuffer).getUint32(12, false);
 
+    if (manifestCipherLength < 16 || manifestCipherLength > orbitFile.size - 50) {
+      throw new Error('Invalid .orbit container: Manifest length out of bounds.');
+    }
+
     onProgress?.(45, 'Deriving AES-256 decryption key...');
     const key = await deriveOrbitKey(salt);
 
     onProgress?.(70, 'Decrypting course structure...');
     const manifestStart = orbitFile.size - 24 - manifestCipherLength;
+    if (manifestStart < 26) {
+      throw new Error('Invalid .orbit container: Corrupted manifest offset.');
+    }
     const manifestCipherBuffer = await orbitFile.slice(manifestStart, manifestStart + manifestCipherLength).arrayBuffer();
 
     let decryptedManifestBuffer: ArrayBuffer;

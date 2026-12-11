@@ -12,6 +12,13 @@ dist
 dist-ssr
 *.local
 
+# Binaries and bundles
+OrbitPackager.exe
+*.zip
+cli/bundle.js
+cli/sea-prep.blob
+test_out.orbit
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json

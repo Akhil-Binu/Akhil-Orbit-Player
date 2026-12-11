@@ -8,7 +8,7 @@
     "Akhil Binu <AkhilBinuRoom@gmail.com>"
   ],
   "engines": {
-    "node": "26.x"
+    "node": ">=20.0.0"
   },
   "license": "MIT",
   "homepage": "https://akhil-orbit-player.vercel.app/",
@@ -41,14 +41,18 @@
     "pack:orbit": "node generate_mock_orbit_course.cjs"
   },
   "dependencies": {
+    "@ffmpeg/ffmpeg": "^0.12.15",
+    "@ffmpeg/util": "^0.12.2",
     "@types/jszip": "^3.4.0",
+    "dashjs": "^5.3.0",
     "docx-preview": "^0.4.0",
+    "hls.js": "^1.7.5",
     "jszip": "^3.10.1",
     "lucide-react": "^1.16.0",
+    "mpegts.js": "^1.8.2",
     "pdfjs-dist": "^6.2.108",
     "react": "^19.2.6",
-    "react-dom": "^19.2.6",
-    "xlsx": "^0.18.5"
+    "react-dom": "^19.2.6"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

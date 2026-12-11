@@ -1,19 +1,22 @@
 ---
 name: Feature Request
-about: Suggest an idea or enhancement for Orbit Media Player
+about: Suggest a new idea, document engine, or playback enhancement for Orbit Player
 title: '[FEAT] '
-labels: enhancement
+labels: ['enhancement']
 assignees: ''
 ---
 
-**Is your feature request related to a problem? Please describe.**
-A clear and concise description of what the problem is. Ex. I'm always frustrated when [...]
+## Summary
+A clear and concise description of the proposed feature or capability.
 
-**Describe the Solution You'd Like**
-A clear and concise description of what you want to happen.
+## Problem or User Need
+Is your feature request related to a specific challenge or limitation? (e.g., "I want to inspect EPUB files directly without extracting them first.")
 
-**Describe Alternatives You've Considered**
-A clear and concise description of any alternative solutions or features you've considered.
+## Proposed Solution
+Describe how you envision the feature working, including UI interactions or architectural flow.
 
-**Additional Context**
-Add any other context, mockups, or screenshots about the feature request here.
+## Alternative Approaches Considered
+List any alternative tools or workarounds you have considered.
+
+## Additional Context
+Add any mockups, sample files, or relevant specifications that help illustrate the request.
