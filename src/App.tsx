@@ -2341,7 +2341,10 @@ export default function App() {
               {currentLesson.type === 'video' && (
                 <button
                   className="app-topbar-btn"
-                  onClick={() => setAutoPauseOnBlur(prev => !prev)}
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    setAutoPauseOnBlur(prev => !prev);
+                  }}
                   aria-pressed={autoPauseOnBlur}
                   title={
                     autoPauseOnBlur
