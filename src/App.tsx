@@ -3,7 +3,7 @@ import {
   FolderOpen, UploadCloud, GraduationCap, ChevronLeft, 
   ChevronRight, CheckCircle2, Bookmark, FileText, Sparkles, BookOpen,
   Music, HelpCircle, Link2, ExternalLink, PanelRightClose, PanelRightOpen,
-  Lock, ShieldCheck, Radio, Globe, Play, Trash2, X, ListVideo, Monitor
+  Lock, ShieldCheck, Radio, Globe, Play, Trash2, X, ListVideo, Monitor, MonitorPause
 } from 'lucide-react';
 import { parseDirectory, parseFileList, buildCourseDataFromFolder, getFileObject } from './utils/fileSystem';
 import type { CourseData, CourseFile } from './utils/fileSystem';
@@ -97,6 +97,22 @@ export default function App() {
     return saved !== null ? saved === 'true' : true;
   });
   const [rightPanelTab, setRightPanelTab] = useState<'notes' | 'bookmarks'>('notes');
+  const [autoPauseOnBlur, setAutoPauseOnBlur] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('orbit_auto_pause_on_blur');
+      return saved !== null ? saved === 'true' : true;
+    } catch {
+      return true;
+    }
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('orbit_auto_pause_on_blur', String(autoPauseOnBlur));
+    } catch {
+      // ignore
+    }
+  }, [autoPauseOnBlur]);
 
   useEffect(() => {
     if (typeof window === 'undefined' || window.innerWidth > 1180) {
@@ -668,6 +684,7 @@ export default function App() {
               onAddBookmark={handleAddBookmark}
               bookmarks={bookmarks}
               hasNextLesson={hasNextLesson}
+              autoPauseOnBlur={autoPauseOnBlur}
               isLessonCompleted={!!completedLessons[currentLesson.path]}
               onToggleCompleted={() => handleToggleCompleted(currentLesson.path)}
               onVideoCompleted={() => {
@@ -2319,6 +2336,37 @@ export default function App() {
                 <Monitor size={14} />
                 <span className="app-topbar-label">Screencast</span>
               </button>
+
+              {/* Auto-Pause on Tab Switch / Window Blur Toggle */}
+              {currentLesson.type === 'video' && (
+                <button
+                  className="app-topbar-btn"
+                  onClick={() => setAutoPauseOnBlur(prev => !prev)}
+                  aria-pressed={autoPauseOnBlur}
+                  title={
+                    autoPauseOnBlur
+                      ? 'Auto-pause on tab/window switch: ON (click to turn off)'
+                      : 'Auto-pause on tab/window switch: OFF (click to turn on)'
+                  }
+                  style={{
+                    background: autoPauseOnBlur ? 'rgba(245, 158, 11, 0.14)' : 'rgba(255, 255, 255, 0.04)',
+                    border: autoPauseOnBlur ? '1px solid rgba(245, 158, 11, 0.42)' : '1px solid rgba(255, 255, 255, 0.09)',
+                    color: autoPauseOnBlur ? '#fcd34d' : '#a1a1aa',
+                    padding: '0 11px',
+                    fontSize: '0.79rem',
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '6px'
+                  }}
+                >
+                  <MonitorPause size={14} />
+                  <span className="app-topbar-label">
+                    {autoPauseOnBlur ? 'Auto-Pause' : 'Auto-Pause Off'}
+                  </span>
+                </button>
+              )}
 
               {/* Turn off/on Notes & Bookmarks Button */}
               <button

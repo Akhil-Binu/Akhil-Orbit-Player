@@ -442,6 +442,7 @@ video::cue {
   align-items: center;
   justify-content: space-between;
   gap: 8px 10px;
+  flex-shrink: 0;
   margin-bottom: 14px;
   padding: 7px 12px;
   background: rgba(17, 18, 27, 0.78);
@@ -678,11 +679,56 @@ video::cue {
 .vp-container {
   container-type: inline-size;
   container-name: player;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+.vp-stage {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  background-color: #050508;
+  z-index: 1;
+}
+
+.vp-container.is-fullscreen .vp-stage {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
 }
 
 .vp-controls {
+  padding: 10px 18px 12px 18px;
+  gap: 8px;
+  z-index: 10;
+}
+
+.vp-controls.vp-controls-docked {
+  position: relative;
+  flex-shrink: 0;
+  width: 100%;
+  padding: 10px 18px 12px 18px;
+  gap: 8px;
+  background: rgba(10, 11, 18, 0.96);
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.vp-controls.vp-controls-overlay {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  right: 0;
   padding: 28px 20px 14px 20px;
   gap: 10px;
+  background: linear-gradient(to top, rgba(6, 7, 13, 0.94) 0%, rgba(6, 7, 13, 0.68) 58%, transparent 100%);
 }
 
 @container player (max-width: 840px) {
@@ -696,7 +742,12 @@ video::cue {
 }
 
 @container player (max-width: 720px) {
-  .vp-controls {
+  .vp-controls.vp-controls-docked {
+    padding: 8px 10px 10px 10px !important;
+    gap: 6px !important;
+  }
+
+  .vp-controls.vp-controls-overlay {
     padding: 16px 10px 10px 10px !important;
     gap: 6px !important;
   }
@@ -993,7 +1044,12 @@ video::cue {
   }
 
   /* Video player compact mobile toolbar */
-  .vp-controls {
+  .vp-controls.vp-controls-docked {
+    padding: 8px 10px 10px 10px !important;
+    gap: 6px !important;
+  }
+
+  .vp-controls.vp-controls-overlay {
     padding: 16px 10px 10px 10px !important;
     gap: 6px !important;
   }

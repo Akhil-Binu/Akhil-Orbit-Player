@@ -76,6 +76,7 @@ interface VideoPlayerProps {
   onAddBookmark: (timestamp: number, note: string) => void;
   bookmarks?: VideoBookmark[];
   hasNextLesson?: boolean;
+  autoPauseOnBlur?: boolean;
   onVideoCompleted?: () => void;
   isLessonCompleted?: boolean;
   onToggleCompleted?: () => void;
@@ -110,6 +111,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   onAddBookmark,
   bookmarks,
   hasNextLesson = false,
+  autoPauseOnBlur = true,
   onVideoCompleted,
   isLessonCompleted = false,
   onToggleCompleted
@@ -1047,6 +1049,44 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isPlaying, isFullscreen, isMuted, isSubtitlesOn, duration, selectedAudioTrackId, allAudioTracks, activeAudioTrack]);
 
+  // Auto-pause video when switching browser tabs or focusing another window (controlled from top header toggle)
+  useEffect(() => {
+    if (!autoPauseOnBlur) return;
+
+    const pauseOnAway = () => {
+      // Keep playing if user explicitly moved video to PiP or a Second-Screen Cast window
+      if (isInPiP || isSecondScreenOpen) return;
+      const v = videoRef.current;
+      if (!v || v.paused) return;
+
+      v.pause();
+      if (audioRef.current && activeAudioTrack?.url) {
+        audioRef.current.pause();
+      }
+      setIsPlaying(false);
+      setResumeNotice('Auto-paused (switched tab/window)');
+      setTimeout(() => setResumeNotice(''), 3000);
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.hidden || document.visibilityState === 'hidden') {
+        pauseOnAway();
+      }
+    };
+
+    const handleWindowBlur = () => {
+      pauseOnAway();
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('blur', handleWindowBlur);
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('blur', handleWindowBlur);
+    };
+  }, [autoPauseOnBlur, isInPiP, isSecondScreenOpen, activeAudioTrack?.url]);
+
   // Keep bottom control bar persistently visible in standard/cinema view (like docked YouTube player);
   // auto-hide after 3s of idle mouse ONLY inside true Fullscreen when no menus/scrubbing are active.
   useEffect(() => {
@@ -1181,8 +1221,19 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     if (!ctx) return;
 
     try {
-      if (videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
-        ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
+      const vw = videoEl.videoWidth;
+      const vh = videoEl.videoHeight;
+      if (vw > 0 && vh > 0) {
+        const cw = canvas.width;
+        const ch = canvas.height;
+        const scale = Math.min(cw / vw, ch / vh);
+        const dw = vw * scale;
+        const dh = vh * scale;
+        const dx = (cw - dw) / 2;
+        const dy = (ch - dh) / 2;
+        ctx.fillStyle = '#000000';
+        ctx.fillRect(0, 0, cw, ch);
+        ctx.drawImage(videoEl, dx, dy, dw, dh);
         setHasRenderedFrame(true);
 
         // Cache this frame for fast return scrubbing (round to nearest 2 seconds)
@@ -2275,7 +2326,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   return (
     <div 
       ref={containerRef}
-      className="vp-container"
+      className={isFullscreen ? 'vp-container is-fullscreen' : 'vp-container'}
       style={{
         position: 'relative',
         width: '100%',
@@ -2284,66 +2335,203 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         borderRadius: isFullscreen ? '0px' : '16px',
         overflow: 'hidden',
         boxShadow: isFullscreen ? 'none' : '0 24px 64px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.04)',
-        border: isFullscreen ? 'none' : '1px solid rgba(255, 255, 255, 0.09)',
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center'
+        border: isFullscreen ? 'none' : '1px solid rgba(255, 255, 255, 0.09)'
       }}
     >
-      <video
-        ref={videoRef}
-        src={(activeEngine === 'mpegts' || activeEngine === 'hls' || activeEngine === 'dash') ? undefined : effectiveVideoSrc}
-        onClick={togglePlay}
-        onDoubleClick={toggleFullscreen}
-        onLoadedMetadata={handleLoadedMetadata}
-        onTimeUpdate={handleTimeUpdate}
-        onEnded={handleVideoEnded}
-        onError={handleVideoMediaError}
-        onPlay={() => {
-          setIsPlaying(true);
-          if (audioRef.current && activeAudioTrack.url && videoRef.current) {
-            videoRef.current.muted = true;
-            const rawT = Math.max(0, videoRef.current.currentTime + audioSyncOffsetRef.current);
-            const snappedT = snapAudioTimeToBuffered(audioRef.current, rawT);
-            try { audioRef.current.currentTime = snappedT; } catch { /* ignore */ }
-            audioRef.current.play().catch(() => {});
-          }
-        }}
-        onPause={() => {
-          setIsPlaying(false);
-          if (audioRef.current && activeAudioTrack.url) {
-            audioRef.current.pause();
-          }
-        }}
-        onSeeked={() => {
-          if (videoRef.current) {
-            streamingAudioBridgeRef.current?.notifyTime(videoRef.current.currentTime);
-            if (audioRef.current && activeAudioTrack.url) {
+      <div className="vp-stage">
+        <video
+          ref={videoRef}
+          src={(activeEngine === 'mpegts' || activeEngine === 'hls' || activeEngine === 'dash') ? undefined : effectiveVideoSrc}
+          onClick={togglePlay}
+          onDoubleClick={toggleFullscreen}
+          onLoadedMetadata={handleLoadedMetadata}
+          onTimeUpdate={handleTimeUpdate}
+          onEnded={handleVideoEnded}
+          onError={handleVideoMediaError}
+          onPlay={() => {
+            setIsPlaying(true);
+            if (audioRef.current && activeAudioTrack.url && videoRef.current) {
+              videoRef.current.muted = true;
               const rawT = Math.max(0, videoRef.current.currentTime + audioSyncOffsetRef.current);
               const snappedT = snapAudioTimeToBuffered(audioRef.current, rawT);
               try { audioRef.current.currentTime = snappedT; } catch { /* ignore */ }
+              audioRef.current.play().catch(() => {});
             }
-          }
-        }}
-        style={{
-          width: '100%',
-          height: '100%',
-          objectFit: 'contain',
-          cursor: 'pointer'
-        }}
-      >
-        {(allSubtitles || []).map((track, idx) => (
-          <track
-            key={`${track.url}_${idx}`}
-            kind="subtitles"
-            src={track.url}
-            srcLang={track.srclang || 'en'}
-            label={track.label}
-            default={isSubtitlesOn && idx === selectedSubtitleIndex}
-            onLoad={() => applySubtitleMode(isSubtitlesOn, selectedSubtitleIndex)}
-          />
-        ))}
-      </video>
+          }}
+          onPause={() => {
+            setIsPlaying(false);
+            if (audioRef.current && activeAudioTrack.url) {
+              audioRef.current.pause();
+            }
+          }}
+          onSeeked={() => {
+            if (videoRef.current) {
+              streamingAudioBridgeRef.current?.notifyTime(videoRef.current.currentTime);
+              if (audioRef.current && activeAudioTrack.url) {
+                const rawT = Math.max(0, videoRef.current.currentTime + audioSyncOffsetRef.current);
+                const snappedT = snapAudioTimeToBuffered(audioRef.current, rawT);
+                try { audioRef.current.currentTime = snappedT; } catch { /* ignore */ }
+              }
+            }
+          }}
+          style={{
+            width: '100%',
+            height: '100%',
+            objectFit: 'contain',
+            display: 'block',
+            cursor: 'pointer'
+          }}
+        >
+          {(allSubtitles || []).map((track, idx) => (
+            <track
+              key={`${track.url}_${idx}`}
+              kind="subtitles"
+              src={track.url}
+              srcLang={track.srclang || 'en'}
+              label={track.label}
+              default={isSubtitlesOn && idx === selectedSubtitleIndex}
+              onLoad={() => applySubtitleMode(isSubtitlesOn, selectedSubtitleIndex)}
+            />
+          ))}
+        </video>
+
+        {/* Non-blocking Floating Pill for Universal Audio Bridge (Only shown on errors or explicit one-shot conversions; live streaming runs silently) */}
+        {(audioBridgeProgress || streamingAudioStatus?.state === 'error') && !codecJobProgress && (
+          <div style={{
+            position: 'absolute',
+            top: '16px',
+            left: '50%',
+            transform: 'translateX(-50%)',
+            background: streamingAudioStatus?.state === 'error' ? 'rgba(32, 12, 16, 0.72)' : 'rgba(12, 14, 22, 0.58)',
+            backdropFilter: 'blur(12px)',
+            WebkitBackdropFilter: 'blur(12px)',
+            border: streamingAudioStatus?.state === 'error' ? '1px solid rgba(239, 68, 68, 0.45)' : '1px solid rgba(255, 255, 255, 0.14)',
+            borderRadius: '999px',
+            padding: '7px 14px',
+            display: 'flex',
+            alignItems: 'center',
+            gap: '10px',
+            zIndex: 22,
+            boxShadow: '0 8px 24px rgba(0, 0, 0, 0.4)',
+            maxWidth: '92%'
+          }}>
+            {streamingAudioStatus?.state === 'error' ? (
+              <AlertTriangle size={14} color="#f87171" style={{ flexShrink: 0 }} />
+            ) : (
+              <div style={{
+                width: '14px',
+                height: '14px',
+                border: '2px solid rgba(129, 140, 248, 0.3)',
+                borderTopColor: '#818cf8',
+                borderRadius: '50%',
+                animation: 'spin 0.7s linear infinite',
+                flexShrink: 0
+              }} />
+            )}
+            <span style={{ fontSize: '0.78rem', color: '#ffffff', fontWeight: 500, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+              {audioBridgeProgress
+                ? `${audioBridgeProgress.message} (${audioBridgeProgress.progress}%)`
+                : streamingAudioStatus?.message}
+            </span>
+            {streamingAudioStatus?.state === 'error' && fileObj && (
+              <>
+                <button
+                  onClick={() => {
+                    audioBridgeAutoRetryRef.current = 0;
+                    const params = lastAudioBridgeParamsRef.current;
+                    runUniversalAudioBridge(
+                      params?.file || fileObj,
+                      params?.streamIndex ?? 0,
+                      params?.codecHint || 'E-AC-3',
+                      activeLessonSessionRef.current,
+                      params?.trackKey || 'default'
+                    );
+                  }}
+                  style={{
+                    background: 'rgba(16, 185, 129, 0.25)',
+                    border: '1px solid rgba(16, 185, 129, 0.55)',
+                    color: '#6ee7b7',
+                    borderRadius: '999px',
+                    padding: '2px 10px',
+                    fontSize: '0.7rem',
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                    flexShrink: 0
+                  }}
+                >
+                  Retry Audio
+                </button>
+                {fileObj.size <= 500 * 1024 * 1024 && (
+                  <button
+                    onClick={() => runUniversalVideoConversion(fileObj, 'remux-audio-aac', activeLessonSessionRef.current)}
+                    style={{
+                      background: 'rgba(99, 102, 241, 0.25)',
+                      border: '1px solid rgba(99, 102, 241, 0.5)',
+                      color: '#c7d2fe',
+                      borderRadius: '999px',
+                      padding: '2px 10px',
+                      fontSize: '0.7rem',
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                      flexShrink: 0
+                    }}
+                  >
+                    Remux MP4
+                  </button>
+                )}
+              </>
+            )}
+            <button
+              onClick={() => {
+                if (audioBridgeProgress) {
+                  cancelActiveCodecJob();
+                  setAudioBridgeProgress(null);
+                }
+                if (streamingAudioStatus?.state === 'error') {
+                  setStreamingAudioStatus(null);
+                }
+              }}
+              title="Dismiss"
+              style={{
+                background: 'none',
+                border: 'none',
+                color: 'rgba(255,255,255,0.6)',
+                cursor: 'pointer',
+                padding: '2px',
+                display: 'flex',
+                alignItems: 'center'
+              }}
+            >
+              <X size={13} />
+            </button>
+          </div>
+        )}
+
+        {/* Toast Notice for Resuming */}
+        {resumeNotice && (
+          <div style={{
+            position: 'absolute',
+            top: '16px',
+            left: '50%',
+            transform: 'translateX(-50%)',
+            backgroundColor: 'rgba(12, 14, 22, 0.56)',
+            border: '1px solid rgba(255, 255, 255, 0.14)',
+            color: '#ffffff',
+            padding: '7px 14px',
+            borderRadius: '999px',
+            fontSize: '0.8rem',
+            fontWeight: 500,
+            backdropFilter: 'blur(10px)',
+            WebkitBackdropFilter: 'blur(10px)',
+            boxShadow: '0 6px 20px rgba(0, 0, 0, 0.35)',
+            pointerEvents: 'none',
+            animation: 'fadeIn 0.3s ease',
+            zIndex: 10
+          }}>
+            {resumeNotice}
+          </div>
+        )}
+      </div>
 
       {/* Hidden audio element for external / FFmpeg-bridged audio track (src bound once via useEffect to protect MediaSource) */}
       <audio
@@ -2481,118 +2669,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             }}
           >
             Cancel
-          </button>
-        </div>
-      )}
-
-      {/* Non-blocking Floating Pill for Universal Audio Bridge (Only shown on errors or explicit one-shot conversions; live streaming runs silently) */}
-      {(audioBridgeProgress || streamingAudioStatus?.state === 'error') && !codecJobProgress && (
-        <div style={{
-          position: 'absolute',
-          top: '16px',
-          left: '50%',
-          transform: 'translateX(-50%)',
-          background: streamingAudioStatus?.state === 'error' ? 'rgba(32, 12, 16, 0.72)' : 'rgba(12, 14, 22, 0.58)',
-          backdropFilter: 'blur(12px)',
-          WebkitBackdropFilter: 'blur(12px)',
-          border: streamingAudioStatus?.state === 'error' ? '1px solid rgba(239, 68, 68, 0.45)' : '1px solid rgba(255, 255, 255, 0.14)',
-          borderRadius: '999px',
-          padding: '7px 14px',
-          display: 'flex',
-          alignItems: 'center',
-          gap: '10px',
-          zIndex: 22,
-          boxShadow: '0 8px 24px rgba(0, 0, 0, 0.4)',
-          maxWidth: '92%'
-        }}>
-          {streamingAudioStatus?.state === 'error' ? (
-            <AlertTriangle size={14} color="#f87171" style={{ flexShrink: 0 }} />
-          ) : (
-            <div style={{
-              width: '14px',
-              height: '14px',
-              border: '2px solid rgba(129, 140, 248, 0.3)',
-              borderTopColor: '#818cf8',
-              borderRadius: '50%',
-              animation: 'spin 0.7s linear infinite',
-              flexShrink: 0
-            }} />
-          )}
-          <span style={{ fontSize: '0.78rem', color: '#ffffff', fontWeight: 500, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-            {audioBridgeProgress
-              ? `${audioBridgeProgress.message} (${audioBridgeProgress.progress}%)`
-              : streamingAudioStatus?.message}
-          </span>
-          {streamingAudioStatus?.state === 'error' && fileObj && (
-            <>
-              <button
-                onClick={() => {
-                  audioBridgeAutoRetryRef.current = 0;
-                  const params = lastAudioBridgeParamsRef.current;
-                  runUniversalAudioBridge(
-                    params?.file || fileObj,
-                    params?.streamIndex ?? 0,
-                    params?.codecHint || 'E-AC-3',
-                    activeLessonSessionRef.current,
-                    params?.trackKey || 'default'
-                  );
-                }}
-                style={{
-                  background: 'rgba(16, 185, 129, 0.25)',
-                  border: '1px solid rgba(16, 185, 129, 0.55)',
-                  color: '#6ee7b7',
-                  borderRadius: '999px',
-                  padding: '2px 10px',
-                  fontSize: '0.7rem',
-                  fontWeight: 600,
-                  cursor: 'pointer',
-                  flexShrink: 0
-                }}
-              >
-                Retry Audio
-              </button>
-              {fileObj.size <= 500 * 1024 * 1024 && (
-                <button
-                  onClick={() => runUniversalVideoConversion(fileObj, 'remux-audio-aac', activeLessonSessionRef.current)}
-                  style={{
-                    background: 'rgba(99, 102, 241, 0.25)',
-                    border: '1px solid rgba(99, 102, 241, 0.5)',
-                    color: '#c7d2fe',
-                    borderRadius: '999px',
-                    padding: '2px 10px',
-                    fontSize: '0.7rem',
-                    fontWeight: 600,
-                    cursor: 'pointer',
-                    flexShrink: 0
-                  }}
-                >
-                  Remux MP4
-                </button>
-              )}
-            </>
-          )}
-          <button
-            onClick={() => {
-              if (audioBridgeProgress) {
-                cancelActiveCodecJob();
-                setAudioBridgeProgress(null);
-              }
-              if (streamingAudioStatus?.state === 'error') {
-                setStreamingAudioStatus(null);
-              }
-            }}
-            title="Dismiss"
-            style={{
-              background: 'none',
-              border: 'none',
-              color: 'rgba(255,255,255,0.6)',
-              cursor: 'pointer',
-              padding: '2px',
-              display: 'flex',
-              alignItems: 'center'
-            }}
-          >
-            <X size={13} />
           </button>
         </div>
       )}
@@ -3091,31 +3167,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         </div>
       )}
 
-      {/* Toast Notice for Resuming */}
-      {resumeNotice && (
-        <div style={{
-          position: 'absolute',
-          top: '16px',
-          left: '50%',
-          transform: 'translateX(-50%)',
-          backgroundColor: 'rgba(12, 14, 22, 0.56)',
-          border: '1px solid rgba(255, 255, 255, 0.14)',
-          color: '#ffffff',
-          padding: '7px 14px',
-          borderRadius: '999px',
-          fontSize: '0.8rem',
-          fontWeight: 500,
-          backdropFilter: 'blur(10px)',
-          WebkitBackdropFilter: 'blur(10px)',
-          boxShadow: '0 6px 20px rgba(0, 0, 0, 0.35)',
-          pointerEvents: 'none',
-          animation: 'fadeIn 0.3s ease',
-          zIndex: 10
-        }}>
-          {resumeNotice}
-        </div>
-      )}
-
       {/* Subtle Fullscreen-only slim bottom progress line when controls auto-hide */}
       {!showControls && isFullscreen && duration > 0 && (
         <div style={{
@@ -3136,19 +3187,13 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         </div>
       )}
 
-      {/* Controls Overlay */}
+      {/* Controls Bar (Docked below video stage in normal view; overlaid in Fullscreen) */}
       {showControls && (
         <div
-          className="vp-controls"
+          className={isFullscreen ? 'vp-controls vp-controls-overlay' : 'vp-controls vp-controls-docked'}
           style={{
-            position: 'absolute',
-            bottom: 0,
-            left: 0,
-            right: 0,
-            background: 'linear-gradient(to top, rgba(6, 7, 13, 0.94) 0%, rgba(6, 7, 13, 0.68) 58%, transparent 100%)',
             display: 'flex',
             flexDirection: 'column',
-            zIndex: 5,
             transition: 'opacity 0.25s ease',
             opacity: 1
           }}
@@ -3170,9 +3215,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 <span style={{ 
                   fontSize: '0.8rem', 
                   color: '#ffffff', 
-                  fontVariationSettings: '"tnum" 1', 
-                  minWidth: '45px', 
-                  textAlign: 'right', 
+                  fontVariationSettings: '"tnum" 1',
+                  fontVariantNumeric: 'tabular-nums',
+                  minWidth: duration >= 3600 ? '54px' : '42px', 
+                  textAlign: 'left', 
+                  whiteSpace: 'nowrap',
+                  flexShrink: 0,
                   userSelect: 'none',
                   fontWeight: 500
                 }}>
@@ -3508,8 +3556,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                       color: showRemainingTime ? '#ffffff' : 'rgba(255, 255, 255, 0.78)',
                       fontVariationSettings: '"tnum" 1',
                       fontVariantNumeric: 'tabular-nums',
-                      minWidth: '52px',
-                      textAlign: 'center',
+                      minWidth: duration >= 3600 ? '64px' : '52px',
+                      textAlign: 'right',
+                      whiteSpace: 'nowrap',
+                      flexShrink: 0,
                       cursor: 'pointer',
                       userSelect: 'none',
                       fontWeight: 500,
@@ -3539,6 +3589,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             <div className="vp-toolbar-left">
               {/* Skip Back 10s */}
               <button 
+                className="vp-icon-btn"
                 onClick={() => seek(-10)} 
                 title="Seek backward 10s (J)"
                 style={{
@@ -3546,10 +3597,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   border: 'none',
                   color: 'rgba(255,255,255,0.8)',
                   cursor: 'pointer',
-                  padding: '4px',
-                  display: 'flex',
-                  alignItems: 'center',
-                  transition: 'color var(--transition-fast)'
+                  padding: '4px'
                 }}
                 onMouseEnter={(e) => e.currentTarget.style.color = 'white'}
                 onMouseLeave={(e) => e.currentTarget.style.color = 'rgba(255,255,255,0.8)'}
@@ -3572,6 +3620,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'center',
+                  flexShrink: 0,
                   transition: 'all 0.15s ease',
                   boxShadow: '0 2px 10px rgba(0,0,0,0.35)'
                 }}
@@ -3581,6 +3630,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
               {/* Skip Forward 10s */}
               <button 
+                className="vp-icon-btn"
                 onClick={() => seek(10)} 
                 title="Seek forward 10s (L)"
                 style={{
@@ -3588,10 +3638,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   border: 'none',
                   color: 'rgba(255,255,255,0.8)',
                   cursor: 'pointer',
-                  padding: '4px',
-                  display: 'flex',
-                  alignItems: 'center',
-                  transition: 'color var(--transition-fast)'
+                  padding: '4px'
                 }}
                 onMouseEnter={(e) => e.currentTarget.style.color = 'white'}
                 onMouseLeave={(e) => e.currentTarget.style.color = 'rgba(255,255,255,0.8)'}
@@ -3601,7 +3648,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
               {/* Replay Button */}
               <button 
-                className="vp-hide-mobile"
+                className="vp-hide-mobile vp-icon-btn"
                 onClick={handleReplay} 
                 title="Replay Video (R)"
                 style={{
@@ -3609,10 +3656,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   border: 'none',
                   color: 'rgba(255,255,255,0.8)',
                   cursor: 'pointer',
-                  padding: '4px',
-                  display: 'flex',
-                  alignItems: 'center',
-                  transition: 'color var(--transition-fast)'
+                  padding: '4px'
                 }}
                 onMouseEnter={(e) => e.currentTarget.style.color = 'white'}
                 onMouseLeave={(e) => e.currentTarget.style.color = 'rgba(255,255,255,0.8)'}
@@ -3621,17 +3665,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               </button>
 
               {/* Volume Slider */}
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }} className="volume-control">
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }} className="volume-control">
                 <button 
+                  className="vp-icon-btn"
                   onClick={toggleMute}
                   style={{
                     background: 'none',
                     border: 'none',
                     color: 'white',
                     cursor: 'pointer',
-                    padding: '4px',
-                    display: 'flex',
-                    alignItems: 'center'
+                    padding: '4px'
                   }}
                 >
                   {isMuted || volume === 0 ? <VolumeX size={18} /> : <Volume2 size={18} />}
@@ -3744,7 +3787,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                     onClick={(e) => e.stopPropagation()}
                     style={{
                       position: 'absolute',
-                      bottom: '36px',
+                      bottom: '84px',
                       left: 0,
                       backgroundColor: 'rgba(20, 20, 25, 0.96)',
                       border: '1px solid rgba(255,255,255,0.12)',
@@ -3753,7 +3796,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                       minWidth: '220px',
                       boxShadow: '0 8px 32px rgba(0,0,0,0.6)',
                       backdropFilter: 'blur(16px)',
-                      zIndex: 100,
+                      zIndex: 35,
                       display: 'flex',
                       flexDirection: 'column',
                       gap: '2px'
@@ -4041,7 +4084,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                     onClick={(e) => e.stopPropagation()}
                     style={{
                       position: 'absolute',
-                      bottom: '36px',
+                      bottom: '84px',
                       right: 0,
                       backgroundColor: 'rgba(20, 20, 25, 0.96)',
                       border: '1px solid rgba(255,255,255,0.12)',
@@ -4051,7 +4094,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                       flexDirection: 'column',
                       gap: '4px',
                       width: '320px',
-                      zIndex: 30,
+                      zIndex: 35,
                       boxShadow: '0 8px 24px rgba(0,0,0,0.6)',
                       backdropFilter: 'blur(12px)',
                       animation: 'fadeIn 0.15s ease-out'
@@ -4321,7 +4364,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                       onClick={(e) => e.stopPropagation()}
                       style={{
                         position: 'absolute',
-                        bottom: '36px',
+                        bottom: '84px',
                         right: 0,
                         backgroundColor: 'rgba(20, 20, 25, 0.96)',
                         border: '1px solid rgba(255,255,255,0.12)',
@@ -4333,7 +4376,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                         minWidth: '160px',
                         maxHeight: '220px',
                         overflowY: 'auto',
-                        zIndex: 30,
+                        zIndex: 35,
                         boxShadow: '0 8px 24px rgba(0,0,0,0.6)',
                         backdropFilter: 'blur(12px)'
                       }}
@@ -4446,7 +4489,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                     onClick={(e) => e.stopPropagation()}
                     style={{
                       position: 'absolute',
-                      bottom: '64px',
+                      bottom: '84px',
                       right: 0,
                       backgroundColor: 'rgba(10, 12, 18, 0.44)',
                       border: '1px solid rgba(255, 255, 255, 0.14)',
@@ -4698,7 +4741,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                     onClick={(e) => e.stopPropagation()}
                     style={{
                       position: 'absolute',
-                      bottom: '36px',
+                      bottom: '84px',
                       right: 0,
                       backgroundColor: 'rgba(18, 19, 28, 0.97)',
                       border: '1px solid rgba(255,255,255,0.14)',
