@@ -2340,10 +2340,19 @@ export default function App() {
               {/* Auto-Pause on Tab Switch / Window Blur Toggle */}
               {currentLesson.type === 'video' && (
                 <button
+                  type="button"
                   className="app-topbar-btn"
-                  onClick={(e) => {
-                    e.currentTarget.blur();
-                    setAutoPauseOnBlur(prev => !prev);
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    setAutoPauseOnBlur(prev => {
+                      const next = !prev;
+                      showToast(
+                        next
+                          ? 'Auto-Pause ON — video will pause on tab/window switch'
+                          : 'Auto-Pause OFF — video will keep playing in background'
+                      );
+                      return next;
+                    });
                   }}
                   aria-pressed={autoPauseOnBlur}
                   title={
@@ -2352,8 +2361,8 @@ export default function App() {
                       : 'Auto-pause on tab/window switch: OFF (click to turn on)'
                   }
                   style={{
-                    background: autoPauseOnBlur ? 'rgba(245, 158, 11, 0.14)' : 'rgba(255, 255, 255, 0.04)',
-                    border: autoPauseOnBlur ? '1px solid rgba(245, 158, 11, 0.42)' : '1px solid rgba(255, 255, 255, 0.09)',
+                    background: autoPauseOnBlur ? 'rgba(245, 158, 11, 0.18)' : 'rgba(255, 255, 255, 0.04)',
+                    border: autoPauseOnBlur ? '1px solid rgba(245, 158, 11, 0.55)' : '1px solid rgba(255, 255, 255, 0.12)',
                     color: autoPauseOnBlur ? '#fcd34d' : '#a1a1aa',
                     padding: '0 11px',
                     fontSize: '0.79rem',
@@ -2361,20 +2370,22 @@ export default function App() {
                     cursor: 'pointer',
                     display: 'flex',
                     alignItems: 'center',
-                    gap: '6px'
+                    gap: '6px',
+                    userSelect: 'none'
                   }}
                 >
-                  <MonitorPause size={14} />
-                  <span className="app-topbar-label">Auto-Pause</span>
+                  <MonitorPause size={14} style={{ pointerEvents: 'none', flexShrink: 0 }} />
+                  <span className="app-topbar-label" style={{ pointerEvents: 'none' }}>Auto-Pause</span>
                   <span style={{
                     fontSize: '0.66rem',
                     fontWeight: 700,
                     lineHeight: 1.2,
-                    padding: '1px 5px',
+                    padding: '2px 6px',
                     borderRadius: '5px',
-                    background: autoPauseOnBlur ? 'rgba(245, 158, 11, 0.24)' : 'rgba(255, 255, 255, 0.08)',
-                    color: autoPauseOnBlur ? '#fde68a' : '#a1a1aa',
-                    letterSpacing: '0.03em'
+                    background: autoPauseOnBlur ? 'rgba(245, 158, 11, 0.3)' : 'rgba(255, 255, 255, 0.1)',
+                    color: autoPauseOnBlur ? '#fef3c7' : '#d4d4d8',
+                    letterSpacing: '0.03em',
+                    pointerEvents: 'none'
                   }}>
                     {autoPauseOnBlur ? 'ON' : 'OFF'}
                   </span>

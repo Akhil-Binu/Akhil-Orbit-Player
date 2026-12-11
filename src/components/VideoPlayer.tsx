@@ -1064,6 +1064,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const isInPiPRef = useRef(isInPiP);
   const isSecondScreenOpenRef = useRef(isSecondScreenOpen);
   const autoPausedWhileAwayRef = useRef(false);
+  const wasFocusedRef = useRef(typeof document !== 'undefined' ? document.hasFocus() : true);
 
   useEffect(() => { autoPauseOnBlurRef.current = autoPauseOnBlur; }, [autoPauseOnBlur]);
   useEffect(() => { isInPiPRef.current = isInPiP; }, [isInPiP]);
@@ -1076,6 +1077,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       autoPausedWhileAwayRef.current = false;
       return;
     }
+
+    wasFocusedRef.current = document.hasFocus();
 
     const triggerAutoPause = () => {
       if (!autoPauseOnBlurRef.current) return;
@@ -1104,17 +1107,21 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
     const handleVisibilityChange = () => {
       if (document.hidden || document.visibilityState === 'hidden') {
+        wasFocusedRef.current = false;
         triggerAutoPause();
       } else if (document.hasFocus()) {
+        wasFocusedRef.current = true;
         showReturnedNoticeIfNeeded();
       }
     };
 
     const handleWindowBlur = () => {
+      wasFocusedRef.current = false;
       triggerAutoPause();
     };
 
     const handleWindowFocus = () => {
+      wasFocusedRef.current = true;
       if (!document.hidden) {
         showReturnedNoticeIfNeeded();
       }
@@ -1123,12 +1130,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     const handleFocusOut = () => {
       window.setTimeout(() => {
         if (!document.hasFocus()) {
+          wasFocusedRef.current = false;
           triggerAutoPause();
         }
       }, 60);
     };
 
     const handlePageHide = () => {
+      wasFocusedRef.current = false;
       triggerAutoPause();
     };
 
@@ -1138,11 +1147,18 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     window.addEventListener('focus', handleWindowFocus);
     window.addEventListener('pagehide', handlePageHide);
 
-    // Continuously guard against background restarts (e.g., MSE audio chunks, stream auto-play, or missed blur events)
+    // Guard against hidden tabs, focus transitions, or background audio restart races
     const focusPoll = window.setInterval(() => {
-      const isAway = document.hidden || document.visibilityState === 'hidden' || !document.hasFocus();
-      if (isAway) {
+      const isHidden = document.hidden || document.visibilityState === 'hidden';
+      const hasFocus = document.hasFocus();
+      if (isHidden) {
+        wasFocusedRef.current = false;
         triggerAutoPause();
+      } else if (!hasFocus && (wasFocusedRef.current || autoPausedWhileAwayRef.current)) {
+        wasFocusedRef.current = false;
+        triggerAutoPause();
+      } else if (hasFocus) {
+        wasFocusedRef.current = true;
       }
     }, 250);
 
@@ -1220,7 +1236,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       }
       setIsPlaying(false);
     } else {
-      videoRef.current.play().catch(err => console.log('Playback error:', err));
+      videoRef.current
+        .play()
+        .then(() => {
+          wasFocusedRef.current = document.hasFocus();
+          setIsPlaying(true);
+        })
+        .catch(err => {
+          console.log('Playback error:', err);
+          setIsPlaying(false);
+        });
       if (audioRef.current && activeAudioTrack.url) {
         videoRef.current.muted = true;
         const rawT = Math.max(0, videoRef.current.currentTime + audioSyncOffset);
@@ -1232,7 +1257,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         }
         audioRef.current.play().catch(err => console.log('Audio playback error:', err));
       }
-      setIsPlaying(true);
     }
   };
 
@@ -2436,14 +2460,15 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           onEnded={handleVideoEnded}
           onError={handleVideoMediaError}
           onPlay={() => {
-            const isAway = document.hidden || document.visibilityState === 'hidden' || !document.hasFocus();
-            if (autoPauseOnBlurRef.current && !isInPiPRef.current && !isSecondScreenOpenRef.current && isAway) {
+            const isHidden = document.hidden || document.visibilityState === 'hidden';
+            if (autoPauseOnBlurRef.current && !isInPiPRef.current && !isSecondScreenOpenRef.current && isHidden) {
               videoRef.current?.pause();
               audioRef.current?.pause();
               setIsPlaying(false);
               autoPausedWhileAwayRef.current = true;
               return;
             }
+            wasFocusedRef.current = document.hasFocus();
             autoPausedWhileAwayRef.current = false;
             setIsPlaying(true);
             if (audioRef.current && activeAudioTrack.url && videoRef.current) {
