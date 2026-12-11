@@ -1,10 +1,37 @@
-import React from 'react';
-import { DocxViewer } from './DocxViewer';
-import { PptxViewer } from './PptxViewer';
-import { SpreadsheetViewer } from './SpreadsheetViewer';
-import { PdfViewer } from './PdfViewer';
+import React, { Suspense, lazy } from 'react';
 import { FileText, Download } from 'lucide-react';
 import type { CourseFile } from '../utils/fileSystem';
+
+const PdfViewer = lazy(() => import('./PdfViewer').then(m => ({ default: m.PdfViewer })));
+const DocxViewer = lazy(() => import('./DocxViewer').then(m => ({ default: m.DocxViewer })));
+const PptxViewer = lazy(() => import('./PptxViewer').then(m => ({ default: m.PptxViewer })));
+const SpreadsheetViewer = lazy(() => import('./SpreadsheetViewer').then(m => ({ default: m.SpreadsheetViewer })));
+
+const ViewerFallback: React.FC = () => (
+  <div style={{
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    justifyContent: 'center',
+    height: '100%',
+    gap: '12px',
+    background: 'var(--bg-card)',
+    border: '1px solid var(--border-color)',
+    borderRadius: '16px',
+    color: 'var(--text-secondary)',
+    fontSize: '0.88rem'
+  }}>
+    <div style={{
+      width: '28px',
+      height: '28px',
+      border: '3px solid rgba(99, 102, 241, 0.2)',
+      borderTopColor: 'var(--color-primary)',
+      borderRadius: '50%',
+      animation: 'spin 0.8s linear infinite'
+    }} />
+    <span>Loading document viewer...</span>
+  </div>
+);
 
 interface DocumentViewerProps {
   lesson: CourseFile;
@@ -26,49 +53,57 @@ export const DocumentViewer: React.FC<DocumentViewerProps> = ({
   // 1. PDF Documents (.pdf)
   if (ext === 'pdf' && contentUrl) {
     return (
-      <PdfViewer
-        lesson={lesson}
-        fileObj={fileObj}
-        contentUrl={contentUrl}
-        onToggleCompleted={onToggleCompleted}
-        isCompleted={isCompleted}
-      />
+      <Suspense fallback={<ViewerFallback />}>
+        <PdfViewer
+          lesson={lesson}
+          fileObj={fileObj}
+          contentUrl={contentUrl}
+          onToggleCompleted={onToggleCompleted}
+          isCompleted={isCompleted}
+        />
+      </Suspense>
     );
   }
 
   // 2. Word Documents (.docx, .doc, .dotx, .odt, .rtf)
   if (['docx', 'doc', 'dotx', 'odt', 'rtf'].includes(ext)) {
     return (
-      <DocxViewer
-        lesson={lesson}
-        fileObj={fileObj}
-        onToggleCompleted={onToggleCompleted}
-        isCompleted={isCompleted}
-      />
+      <Suspense fallback={<ViewerFallback />}>
+        <DocxViewer
+          lesson={lesson}
+          fileObj={fileObj}
+          onToggleCompleted={onToggleCompleted}
+          isCompleted={isCompleted}
+        />
+      </Suspense>
     );
   }
 
   // 3. PowerPoint Presentations (.pptx, .ppt, .ppsx, .odp)
   if (['pptx', 'ppt', 'ppsx', 'odp'].includes(ext)) {
     return (
-      <PptxViewer
-        lesson={lesson}
-        fileObj={fileObj}
-        onToggleCompleted={onToggleCompleted}
-        isCompleted={isCompleted}
-      />
+      <Suspense fallback={<ViewerFallback />}>
+        <PptxViewer
+          lesson={lesson}
+          fileObj={fileObj}
+          onToggleCompleted={onToggleCompleted}
+          isCompleted={isCompleted}
+        />
+      </Suspense>
     );
   }
 
   // 4. Spreadsheets (.xlsx, .xls, .csv, .tsv, .ods)
   if (['xlsx', 'xls', 'csv', 'tsv', 'ods'].includes(ext)) {
     return (
-      <SpreadsheetViewer
-        lesson={lesson}
-        fileObj={fileObj}
-        onToggleCompleted={onToggleCompleted}
-        isCompleted={isCompleted}
-      />
+      <Suspense fallback={<ViewerFallback />}>
+        <SpreadsheetViewer
+          lesson={lesson}
+          fileObj={fileObj}
+          onToggleCompleted={onToggleCompleted}
+          isCompleted={isCompleted}
+        />
+      </Suspense>
     );
   }
 

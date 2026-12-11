@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef, Suspense, lazy } from 'react';
 import JSZip from 'jszip';
 import { 
   Archive, FileText, Image as ImageIcon, Code, Folder,
@@ -6,8 +6,9 @@ import {
   FileQuestion, Music, RefreshCw, CheckCircle2, Eye, List, FolderTree,
   AlertCircle, HardDrive, FileSpreadsheet, Presentation
 } from 'lucide-react';
-import { DocumentViewer } from './DocumentViewer';
 import { getFileType, type CourseFile } from '../utils/fileSystem';
+
+const DocumentViewer = lazy(() => import('./DocumentViewer').then(m => ({ default: m.DocumentViewer })));
 
 interface ArchiveViewerProps {
   lesson: CourseFile;
@@ -940,11 +941,13 @@ export const ArchiveViewer: React.FC<ArchiveViewerProps> = ({
                     // 1. Documents & PDFs (Word, PowerPoint, Excel, CSV, PDF)
                     innerFileState.lesson.type === 'document' || innerFileState.lesson.type === 'pdf' ? (
                       <div style={{ flex: 1, height: '100%', padding: '12px' }}>
-                        <DocumentViewer
-                          lesson={innerFileState.lesson}
-                          fileObj={innerFileState.fileObj}
-                          contentUrl={innerFileState.contentUrl}
-                        />
+                        <Suspense fallback={<div style={{ padding: '24px', color: 'var(--text-secondary)' }}>Loading preview...</div>}>
+                          <DocumentViewer
+                            lesson={innerFileState.lesson}
+                            fileObj={innerFileState.fileObj}
+                            contentUrl={innerFileState.contentUrl}
+                          />
+                        </Suspense>
                       </div>
                     ) : 
                     // 2. Images

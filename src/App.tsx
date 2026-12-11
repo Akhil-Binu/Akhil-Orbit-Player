@@ -1,22 +1,15 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, Suspense, lazy } from 'react';
 import { 
   FolderOpen, UploadCloud, GraduationCap, ChevronLeft, 
   ChevronRight, CheckCircle2, Bookmark, FileText, Sparkles, BookOpen,
   Music, HelpCircle, Link2, ExternalLink, PanelRightClose, PanelRightOpen,
   Lock, ShieldCheck, Radio, Globe, Play, Trash2, X, ListVideo, Monitor
 } from 'lucide-react';
-import { ScreencastModal } from './components/ScreencastModal';
 import { parseDirectory, parseFileList, buildCourseDataFromFolder, getFileObject } from './utils/fileSystem';
 import type { CourseData, CourseFile } from './utils/fileSystem';
-import { Sidebar } from './components/Sidebar';
-import { VideoPlayer } from './components/VideoPlayer';
-import { NotesPanel } from './components/NotesPanel';
-import { BookmarksPanel } from './components/BookmarksPanel';
-import { ArchiveViewer } from './components/ArchiveViewer';
-import { DocumentViewer } from './components/DocumentViewer';
 import type { VideoBookmark } from './components/BookmarksPanel';
 import { convertSubtitleToVtt } from './utils/mediaMetadata';
-import { transcodeUniversalAudioFile, type CodecJobProgress } from './utils/codecEngine';
+import type { CodecJobProgress } from './utils/codecEngine';
 import {
   DEMO_STREAMS,
   createSingleStreamCourse,
@@ -27,11 +20,48 @@ import {
   removeRecentStream,
   type RecentStreamItem
 } from './utils/streamUtils';
-import { 
-  exportEncryptedOrbitCourse, 
-  importEncryptedOrbitCourse, 
-  isOrbitEncryptedFile 
-} from './utils/orbitCrypto';
+
+const ScreencastModal = lazy(() => import('./components/ScreencastModal').then(m => ({ default: m.ScreencastModal })));
+const Sidebar = lazy(() => import('./components/Sidebar').then(m => ({ default: m.Sidebar })));
+const VideoPlayer = lazy(() => import('./components/VideoPlayer').then(m => ({ default: m.VideoPlayer })));
+const NotesPanel = lazy(() => import('./components/NotesPanel').then(m => ({ default: m.NotesPanel })));
+const BookmarksPanel = lazy(() => import('./components/BookmarksPanel').then(m => ({ default: m.BookmarksPanel })));
+const ArchiveViewer = lazy(() => import('./components/ArchiveViewer').then(m => ({ default: m.ArchiveViewer })));
+const DocumentViewer = lazy(() => import('./components/DocumentViewer').then(m => ({ default: m.DocumentViewer })));
+
+async function isOrbitEncryptedFile(file: File): Promise<boolean> {
+  if (file.name.toLowerCase().endsWith('.orbit')) return true;
+  if (file.size < 26) return false;
+  try {
+    const slice = await file.slice(0, 8).arrayBuffer();
+    return new TextDecoder().decode(slice) === 'ORBITENC';
+  } catch {
+    return false;
+  }
+}
+
+const LazyLoaderFallback: React.FC<{ label?: string }> = ({ label = 'Loading module...' }) => (
+  <div style={{
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    justifyContent: 'center',
+    height: '100%',
+    gap: '12px',
+    color: 'var(--text-secondary)',
+    fontSize: '0.88rem'
+  }}>
+    <div style={{
+      width: '28px',
+      height: '28px',
+      border: '3px solid rgba(99, 102, 241, 0.2)',
+      borderTopColor: 'var(--color-primary)',
+      borderRadius: '50%',
+      animation: 'spin 0.8s linear infinite'
+    }} />
+    <span>{label}</span>
+  </div>
+);
 
 export default function App() {
   const [courseData, setCourseData] = useState<CourseData | null>(null);
@@ -269,6 +299,7 @@ export default function App() {
             message: `Decoding ${ext.toUpperCase()} audio via Universal Codec Engine...`
           });
           try {
+            const { transcodeUniversalAudioFile } = await import('./utils/codecEngine');
             const decodedUrl = await transcodeUniversalAudioFile(fileObj, (p) => setAudioTranscodeProgress(p));
             setCurrentContentUrl(decodedUrl);
             setIsAudioTranscoded(true);
@@ -439,6 +470,7 @@ export default function App() {
   const handleOpenEncryptedFile = async (file: File) => {
     setCryptoProgress({ active: true, percent: 10, status: 'Decrypting .orbit container...' });
     try {
+      const { importEncryptedOrbitCourse } = await import('./utils/orbitCrypto');
       const data = await importEncryptedOrbitCourse(file, (percent, status) => {
         setCryptoProgress({ active: true, percent, status });
       });
@@ -460,6 +492,7 @@ export default function App() {
     if (!courseData) return;
     setCryptoProgress({ active: true, percent: 5, status: 'Packaging & Encrypting course...' });
     try {
+      const { exportEncryptedOrbitCourse } = await import('./utils/orbitCrypto');
       const { blob, fileName } = await exportEncryptedOrbitCourse(courseData, (percent, status) => {
         setCryptoProgress({ active: true, percent, status });
       });
@@ -621,27 +654,29 @@ export default function App() {
     switch (currentLesson.type) {
       case 'video':
         return currentContentUrl ? (
-          <VideoPlayer
-            videoSrc={currentContentUrl}
-            fileObj={currentFileObject}
-            subtitles={currentSubtitles}
-            audioTracks={currentAudioTracks}
-            lessonName={currentLesson.name}
-            lessonPath={currentLesson.path}
-            courseId={courseData?.title || 'default'}
-            onVideoEnded={handleVideoEnded}
-            onTimeUpdate={setVideoCurrentTime}
-            onAddBookmark={handleAddBookmark}
-            bookmarks={bookmarks}
-            hasNextLesson={hasNextLesson}
-            isLessonCompleted={!!completedLessons[currentLesson.path]}
-            onToggleCompleted={() => handleToggleCompleted(currentLesson.path)}
-            onVideoCompleted={() => {
-              if (courseData && currentLesson && !completedLessons[currentLesson.path]) {
-                handleToggleCompleted(currentLesson.path);
-              }
-            }}
-          />
+          <Suspense fallback={<LazyLoaderFallback label="Loading media engine..." />}>
+            <VideoPlayer
+              videoSrc={currentContentUrl}
+              fileObj={currentFileObject}
+              subtitles={currentSubtitles}
+              audioTracks={currentAudioTracks}
+              lessonName={currentLesson.name}
+              lessonPath={currentLesson.path}
+              courseId={courseData?.title || 'default'}
+              onVideoEnded={handleVideoEnded}
+              onTimeUpdate={setVideoCurrentTime}
+              onAddBookmark={handleAddBookmark}
+              bookmarks={bookmarks}
+              hasNextLesson={hasNextLesson}
+              isLessonCompleted={!!completedLessons[currentLesson.path]}
+              onToggleCompleted={() => handleToggleCompleted(currentLesson.path)}
+              onVideoCompleted={() => {
+                if (courseData && currentLesson && !completedLessons[currentLesson.path]) {
+                  handleToggleCompleted(currentLesson.path);
+                }
+              }}
+            />
+          </Suspense>
         ) : null;
         
       case 'audio':
@@ -707,6 +742,7 @@ export default function App() {
                     message: `Decoding ${currentFileObject.name} via Universal Codec Engine...`
                   });
                   try {
+                    const { transcodeUniversalAudioFile } = await import('./utils/codecEngine');
                     const decodedUrl = await transcodeUniversalAudioFile(currentFileObject, (p) => setAudioTranscodeProgress(p));
                     if (currentContentUrl) URL.revokeObjectURL(currentContentUrl);
                     setCurrentContentUrl(decodedUrl);
@@ -1027,23 +1063,27 @@ export default function App() {
         
       case 'archive':
         return currentFileObject ? (
-          <ArchiveViewer
-            lesson={currentLesson}
-            fileObj={currentFileObject}
-            onToggleCompleted={handleToggleCompleted}
-            isCompleted={!!completedLessons[currentLesson.path]}
-          />
+          <Suspense fallback={<LazyLoaderFallback label="Loading archive explorer..." />}>
+            <ArchiveViewer
+              lesson={currentLesson}
+              fileObj={currentFileObject}
+              onToggleCompleted={handleToggleCompleted}
+              isCompleted={!!completedLessons[currentLesson.path]}
+            />
+          </Suspense>
         ) : null;
         
       case 'document':
         return currentFileObject ? (
-          <DocumentViewer
-            lesson={currentLesson}
-            fileObj={currentFileObject}
-            contentUrl={currentContentUrl}
-            onToggleCompleted={handleToggleCompleted}
-            isCompleted={!!completedLessons[currentLesson.path]}
-          />
+          <Suspense fallback={<LazyLoaderFallback label="Loading document viewer..." />}>
+            <DocumentViewer
+              lesson={currentLesson}
+              fileObj={currentFileObject}
+              contentUrl={currentContentUrl}
+              onToggleCompleted={handleToggleCompleted}
+              isCompleted={!!completedLessons[currentLesson.path]}
+            />
+          </Suspense>
         ) : null;
         
       default:
@@ -1950,11 +1990,15 @@ export default function App() {
         </footer>
         {renderCryptoOverlays()}
         {renderNetworkStreamModal()}
-        <ScreencastModal
-          isOpen={showScreencastModal}
-          onClose={() => setShowScreencastModal(false)}
-          onPlayRecordedFile={handlePlayRecordedScreencast}
-        />
+        {showScreencastModal && (
+          <Suspense fallback={null}>
+            <ScreencastModal
+              isOpen={showScreencastModal}
+              onClose={() => setShowScreencastModal(false)}
+              onPlayRecordedFile={handlePlayRecordedScreencast}
+            />
+          </Suspense>
+        )}
       </div>
     );
   }
@@ -2047,18 +2091,20 @@ export default function App() {
             </div>
           </div>
 
-          <Sidebar
-            courseData={courseData}
-            currentLesson={currentLesson}
-            onSelectLesson={(lesson) => {
-              loadLesson(lesson);
-              if (typeof window !== 'undefined' && window.innerWidth <= 1024) {
-                setIsSidebarOpen(false);
-              }
-            }}
-            completedLessons={completedLessons}
-            onToggleCompleted={handleToggleCompleted}
-          />
+          <Suspense fallback={<LazyLoaderFallback label="Loading curriculum..." />}>
+            <Sidebar
+              courseData={courseData}
+              currentLesson={currentLesson}
+              onSelectLesson={(lesson) => {
+                loadLesson(lesson);
+                if (typeof window !== 'undefined' && window.innerWidth <= 1024) {
+                  setIsSidebarOpen(false);
+                }
+              }}
+              completedLessons={completedLessons}
+              onToggleCompleted={handleToggleCompleted}
+            />
+          </Suspense>
         </div>
       )}
 
@@ -2407,30 +2453,36 @@ export default function App() {
 
           {/* Panel active slot */}
           <div style={{ flex: 1, height: '0px' }}>
-            {rightPanelTab === 'notes' || currentLesson.type !== 'video' ? (
-              <NotesPanel 
-                courseId={courseData.title}
-                lessonPath={currentLesson.path}
-              />
-            ) : (
-              <BookmarksPanel
-                bookmarks={bookmarks}
-                currentTime={videoCurrentTime}
-                onAddBookmark={handleAddBookmark}
-                onDeleteBookmark={handleDeleteBookmark}
-                onSeek={handleSeek}
-              />
-            )}
+            <Suspense fallback={<LazyLoaderFallback label="Loading panel..." />}>
+              {rightPanelTab === 'notes' || currentLesson.type !== 'video' ? (
+                <NotesPanel 
+                  courseId={courseData.title}
+                  lessonPath={currentLesson.path}
+                />
+              ) : (
+                <BookmarksPanel
+                  bookmarks={bookmarks}
+                  currentTime={videoCurrentTime}
+                  onAddBookmark={handleAddBookmark}
+                  onDeleteBookmark={handleDeleteBookmark}
+                  onSeek={handleSeek}
+                />
+              )}
+            </Suspense>
           </div>
         </div>
       )}
       {renderCryptoOverlays()}
       {renderNetworkStreamModal()}
-      <ScreencastModal
-        isOpen={showScreencastModal}
-        onClose={() => setShowScreencastModal(false)}
-        onPlayRecordedFile={handlePlayRecordedScreencast}
-      />
+      {showScreencastModal && (
+        <Suspense fallback={null}>
+          <ScreencastModal
+            isOpen={showScreencastModal}
+            onClose={() => setShowScreencastModal(false)}
+            onPlayRecordedFile={handlePlayRecordedScreencast}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

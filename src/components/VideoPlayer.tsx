@@ -5,9 +5,9 @@ import {
   Headphones, Check, Upload, CheckCircle2, Cpu, Info, X, RefreshCw, AlertTriangle, Radio, Sliders,
   Cast, PictureInPicture2, MonitorUp, Tv
 } from 'lucide-react';
-import Hls from 'hls.js';
-import * as dashjs from 'dashjs';
-import mpegts from 'mpegts.js';
+import type Hls from 'hls.js';
+import type * as dashjs from 'dashjs';
+import type mpegts from 'mpegts.js';
 import { detectStreamProtocol } from '../utils/streamUtils';
 import {
   promptWirelessCast,
@@ -490,6 +490,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     setBufferedPercent(0);
     setStreamAudioTracks([]);
 
+    let isCancelled = false;
+
     // Network Stream Mode (HLS .m3u8, MPEG-DASH .mpd, HTTP-FLV, HTTP-TS, Direct HTTP/HTTPS)
     if (!fileObj && /^https?:\/\//i.test(videoSrc || '')) {
       setDetectedTracks([]);
@@ -499,173 +501,190 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       const videoEl = videoRef.current;
       if (!videoEl) return;
 
-      if (protocol === 'hls') {
-        if (Hls.isSupported()) {
-          setActiveEngine('hls');
-          let recoveredNetwork = false;
-          let recoveredMedia = false;
+      (async () => {
+        if (protocol === 'hls') {
+          const { default: HlsLib } = await import('hls.js');
+          if (isCancelled || sessionId !== activeLessonSessionRef.current) return;
 
-          const hls = new Hls({
-            enableWorker: true,
-            lowLatencyMode: true,
-            backBufferLength: 90
-          });
-          hlsRef.current = hls;
-          hls.loadSource(videoSrc);
-          hls.attachMedia(videoEl);
+          if (HlsLib.isSupported()) {
+            setActiveEngine('hls');
+            let recoveredNetwork = false;
+            let recoveredMedia = false;
 
-          hls.on(Hls.Events.MANIFEST_PARSED, (_evt, data) => {
-            if (sessionId !== activeLessonSessionRef.current) return;
-            const levels = (data.levels || []).map((lvl, idx) => {
-              const kbps = lvl.bitrate ? `${Math.round(lvl.bitrate / 1000)} kbps` : '';
-              const res = lvl.height ? `${lvl.height}p` : `Level ${idx + 1}`;
-              return {
-                index: idx,
-                label: kbps ? `${res} (${kbps})` : res,
-                height: lvl.height,
-                bitrate: lvl.bitrate
-              };
+            const hls = new HlsLib({
+              enableWorker: true,
+              lowLatencyMode: true,
+              backBufferLength: 90
             });
-            // Deduplicate and sort descending by resolution/bitrate
-            levels.sort((a, b) => (b.height || 0) - (a.height || 0) || (b.bitrate || 0) - (a.bitrate || 0));
-            setQualityLevels(levels);
+            hlsRef.current = hls;
+            hls.loadSource(videoSrc);
+            hls.attachMedia(videoEl);
+
+            hls.on(HlsLib.Events.MANIFEST_PARSED, (_evt, data) => {
+              if (isCancelled || sessionId !== activeLessonSessionRef.current) return;
+              const levels = (data.levels || []).map((lvl, idx) => {
+                const kbps = lvl.bitrate ? `${Math.round(lvl.bitrate / 1000)} kbps` : '';
+                const res = lvl.height ? `${lvl.height}p` : `Level ${idx + 1}`;
+                return {
+                  index: idx,
+                  label: kbps ? `${res} (${kbps})` : res,
+                  height: lvl.height,
+                  bitrate: lvl.bitrate
+                };
+              });
+              // Deduplicate and sort descending by resolution/bitrate
+              levels.sort((a, b) => (b.height || 0) - (a.height || 0) || (b.bitrate || 0) - (a.bitrate || 0));
+              setQualityLevels(levels);
+              videoEl.play().then(() => setIsPlaying(true)).catch(() => {});
+            });
+
+            hls.on(HlsLib.Events.LEVEL_LOADED, (_evt, data) => {
+              if (isCancelled || sessionId !== activeLessonSessionRef.current) return;
+              if (data?.details) {
+                setIsLiveStream(Boolean(data.details.live));
+              }
+            });
+
+            hls.on(HlsLib.Events.LEVEL_SWITCHED, (_evt, data) => {
+              if (isCancelled || sessionId !== activeLessonSessionRef.current) return;
+              const lvl = hls.levels?.[data.level];
+              if (lvl?.height) {
+                setCurrentAutoQualityLabel(`${lvl.height}p`);
+              }
+            });
+
+            hls.on(HlsLib.Events.AUDIO_TRACKS_UPDATED, (_evt, data) => {
+              if (isCancelled || sessionId !== activeLessonSessionRef.current) return;
+              const tracks: AudioTrackOption[] = (data.audioTracks || []).map((t, idx) => ({
+                id: `hls_audio_${idx}`,
+                label: t.name || t.lang || `Audio ${idx + 1}`,
+                language: t.lang || undefined,
+                internalIndex: idx,
+                isInternal: true
+              }));
+              setStreamAudioTracks(tracks);
+            });
+
+            hls.on(HlsLib.Events.ERROR, (_evt, data) => {
+              if (isCancelled || sessionId !== activeLessonSessionRef.current) return;
+              if (!data.fatal) return;
+              if (data.type === HlsLib.ErrorTypes.NETWORK_ERROR && !recoveredNetwork) {
+                recoveredNetwork = true;
+                hls.startLoad();
+              } else if (data.type === HlsLib.ErrorTypes.MEDIA_ERROR && !recoveredMedia) {
+                recoveredMedia = true;
+                hls.recoverMediaError();
+              } else {
+                setCodecError(
+                  data.details === 'manifestLoadError'
+                    ? 'Unable to load HLS stream (.m3u8). The remote server may be offline or blocking browser CORS requests.'
+                    : `HLS stream playback error: ${data.details || data.type}`
+                );
+              }
+            });
+          } else if (videoEl.canPlayType('application/vnd.apple.mpegurl')) {
+            setActiveEngine('native');
+            videoEl.src = videoSrc;
             videoEl.play().then(() => setIsPlaying(true)).catch(() => {});
-          });
+          } else {
+            setCodecError('HLS playback is not supported in this browser.');
+          }
+        } else if (protocol === 'dash') {
+          setActiveEngine('dash');
+          try {
+            const dashLib = await import('dashjs');
+            if (isCancelled || sessionId !== activeLessonSessionRef.current) return;
 
-          hls.on(Hls.Events.LEVEL_LOADED, (_evt, data) => {
-            if (sessionId !== activeLessonSessionRef.current) return;
-            if (data?.details) {
-              setIsLiveStream(Boolean(data.details.live));
-            }
-          });
+            const player = dashLib.MediaPlayer().create();
+            dashPlayerRef.current = player;
+            player.initialize(videoEl, videoSrc, true);
 
-          hls.on(Hls.Events.LEVEL_SWITCHED, (_evt, data) => {
-            if (sessionId !== activeLessonSessionRef.current) return;
-            const lvl = hls.levels?.[data.level];
-            if (lvl?.height) {
-              setCurrentAutoQualityLabel(`${lvl.height}p`);
-            }
-          });
+            player.on(dashLib.MediaPlayer.events.STREAM_INITIALIZED, () => {
+              if (isCancelled || sessionId !== activeLessonSessionRef.current) return;
+              setIsLiveStream(Boolean(player.isDynamic()));
+              const reps = player.getRepresentationsByType('video') || [];
+              const levels = reps.map((rep: any, idx: number) => {
+                const kbps = rep.bandwidth ? `${Math.round(rep.bandwidth / 1000)} kbps` : '';
+                const res = rep.height ? `${rep.height}p` : `Level ${idx + 1}`;
+                return {
+                  index: idx,
+                  label: kbps ? `${res} (${kbps})` : res,
+                  height: rep.height,
+                  bitrate: rep.bandwidth
+                };
+              });
+              levels.sort((a, b) => (b.height || 0) - (a.height || 0) || (b.bitrate || 0) - (a.bitrate || 0));
+              setQualityLevels(levels);
 
-          hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, (_evt, data) => {
-            if (sessionId !== activeLessonSessionRef.current) return;
-            const tracks: AudioTrackOption[] = (data.audioTracks || []).map((t, idx) => ({
-              id: `hls_audio_${idx}`,
-              label: t.name || t.lang || `Audio ${idx + 1}`,
-              language: t.lang || undefined,
-              internalIndex: idx,
-              isInternal: true
-            }));
-            setStreamAudioTracks(tracks);
-          });
-
-          hls.on(Hls.Events.ERROR, (_evt, data) => {
-            if (sessionId !== activeLessonSessionRef.current) return;
-            if (!data.fatal) return;
-            if (data.type === Hls.ErrorTypes.NETWORK_ERROR && !recoveredNetwork) {
-              recoveredNetwork = true;
-              hls.startLoad();
-            } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !recoveredMedia) {
-              recoveredMedia = true;
-              hls.recoverMediaError();
-            } else {
-              setCodecError(
-                data.details === 'manifestLoadError'
-                  ? 'Unable to load HLS stream (.m3u8). The remote server may be offline or blocking browser CORS requests.'
-                  : `HLS stream playback error: ${data.details || data.type}`
-              );
-            }
-          });
-        } else if (videoEl.canPlayType('application/vnd.apple.mpegurl')) {
-          setActiveEngine('native');
-          videoEl.src = videoSrc;
-          videoEl.play().then(() => setIsPlaying(true)).catch(() => {});
-        } else {
-          setCodecError('HLS playback is not supported in this browser.');
-        }
-      } else if (protocol === 'dash') {
-        setActiveEngine('dash');
-        try {
-          const player = dashjs.MediaPlayer().create();
-          dashPlayerRef.current = player;
-          player.initialize(videoEl, videoSrc, true);
-
-          player.on(dashjs.MediaPlayer.events.STREAM_INITIALIZED, () => {
-            if (sessionId !== activeLessonSessionRef.current) return;
-            setIsLiveStream(Boolean(player.isDynamic()));
-            const reps = player.getRepresentationsByType('video') || [];
-            const levels = reps.map((rep: any, idx: number) => {
-              const kbps = rep.bandwidth ? `${Math.round(rep.bandwidth / 1000)} kbps` : '';
-              const res = rep.height ? `${rep.height}p` : `Level ${idx + 1}`;
-              return {
-                index: idx,
-                label: kbps ? `${res} (${kbps})` : res,
-                height: rep.height,
-                bitrate: rep.bandwidth
-              };
+              const dashAudios = player.getTracksFor('audio') || [];
+              const mappedAudio: AudioTrackOption[] = dashAudios.map((t: any, idx: number) => ({
+                id: `dash_audio_${idx}`,
+                label: t.labels?.[0]?.text || t.lang || `Audio Track ${idx + 1}`,
+                language: t.lang || undefined,
+                internalIndex: idx,
+                isInternal: true
+              }));
+              setStreamAudioTracks(mappedAudio);
             });
-            levels.sort((a, b) => (b.height || 0) - (a.height || 0) || (b.bitrate || 0) - (a.bitrate || 0));
-            setQualityLevels(levels);
 
-            const dashAudios = player.getTracksFor('audio') || [];
-            const mappedAudio: AudioTrackOption[] = dashAudios.map((t: any, idx: number) => ({
-              id: `dash_audio_${idx}`,
-              label: t.labels?.[0]?.text || t.lang || `Audio Track ${idx + 1}`,
-              language: t.lang || undefined,
-              internalIndex: idx,
-              isInternal: true
-            }));
-            setStreamAudioTracks(mappedAudio);
-          });
+            player.on(dashLib.MediaPlayer.events.QUALITY_CHANGE_RENDERED, (e: any) => {
+              if (isCancelled || sessionId !== activeLessonSessionRef.current) return;
+              if (e?.mediaType === 'video' && e?.newRepresentation?.height) {
+                setCurrentAutoQualityLabel(`${e.newRepresentation.height}p`);
+              }
+            });
 
-          player.on(dashjs.MediaPlayer.events.QUALITY_CHANGE_RENDERED, (e: any) => {
-            if (sessionId !== activeLessonSessionRef.current) return;
-            if (e?.mediaType === 'video' && e?.newRepresentation?.height) {
-              setCurrentAutoQualityLabel(`${e.newRepresentation.height}p`);
+            player.on(dashLib.MediaPlayer.events.ERROR, (e: any) => {
+              if (isCancelled || sessionId !== activeLessonSessionRef.current) return;
+              console.warn('[VideoPlayer] dash.js error:', e);
+              setCodecError(
+                'Unable to load MPEG-DASH (.mpd) stream. Check that the stream URL is reachable and allows CORS.'
+              );
+            });
+          } catch (err: any) {
+            if (!isCancelled) setCodecError(err?.message || 'Failed to initialize MPEG-DASH stream engine.');
+          }
+        } else if (protocol === 'flv' || protocol === 'mpegts') {
+          try {
+            const { default: mpegtsLib } = await import('mpegts.js');
+            if (isCancelled || sessionId !== activeLessonSessionRef.current) return;
+
+            if (mpegtsLib.isSupported()) {
+              setActiveEngine('mpegts');
+              const player = mpegtsLib.createPlayer(
+                {
+                  type: protocol === 'flv' ? 'flv' : 'mpegts',
+                  url: videoSrc,
+                  isLive: true
+                },
+                {
+                  enableWorker: false,
+                  enableStashBuffer: true
+                }
+              );
+              mpegtsPlayerRef.current = player;
+              player.attachMediaElement(videoEl);
+              player.on(mpegtsLib.Events.ERROR, (_errType, errDetail) => {
+                if (isCancelled || sessionId !== activeLessonSessionRef.current) return;
+                setCodecError(`Live ${protocol.toUpperCase()} stream error: ${String(errDetail)}`);
+              });
+              player.load();
+              videoEl.play().then(() => setIsPlaying(true)).catch(() => {});
+            } else {
+              setActiveEngine('native');
+              videoEl.play().then(() => setIsPlaying(true)).catch(() => {});
             }
-          });
-
-          player.on(dashjs.MediaPlayer.events.ERROR, (e: any) => {
-            if (sessionId !== activeLessonSessionRef.current) return;
-            console.warn('[VideoPlayer] dash.js error:', e);
-            setCodecError(
-              'Unable to load MPEG-DASH (.mpd) stream. Check that the stream URL is reachable and allows CORS.'
-            );
-          });
-        } catch (err: any) {
-          setCodecError(err?.message || 'Failed to initialize MPEG-DASH stream engine.');
-        }
-      } else if ((protocol === 'flv' || protocol === 'mpegts') && mpegts.isSupported()) {
-        setActiveEngine('mpegts');
-        try {
-          const player = mpegts.createPlayer(
-            {
-              type: protocol === 'flv' ? 'flv' : 'mpegts',
-              url: videoSrc,
-              isLive: true
-            },
-            {
-              enableWorker: false,
-              enableStashBuffer: true
-            }
-          );
-          mpegtsPlayerRef.current = player;
-          player.attachMediaElement(videoEl);
-          player.on(mpegts.Events.ERROR, (_errType, errDetail) => {
-            if (sessionId !== activeLessonSessionRef.current) return;
-            setCodecError(`Live ${protocol.toUpperCase()} stream error: ${String(errDetail)}`);
-          });
-          player.load();
+          } catch (err: any) {
+            if (!isCancelled) setCodecError(err?.message || `Failed to start ${protocol.toUpperCase()} stream.`);
+          }
+        } else {
+          setActiveEngine('native');
           videoEl.play().then(() => setIsPlaying(true)).catch(() => {});
-        } catch (err: any) {
-          setCodecError(err?.message || `Failed to start ${protocol.toUpperCase()} stream.`);
         }
-      } else {
-        setActiveEngine('native');
-        videoEl.play().then(() => setIsPlaying(true)).catch(() => {});
-      }
+      })();
 
       return () => {
+        isCancelled = true;
         destroyMpegtsPlayer();
       };
     }
@@ -676,11 +695,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       return;
     }
 
-    let isCancelled = false;
     setIsScanningTracks(true);
 
     inspectMediaContainer(fileObj)
-      .then((info) => {
+      .then(async (info) => {
         if (isCancelled || sessionId !== activeLessonSessionRef.current) return;
 
         setMediaInfo(info);
@@ -701,39 +719,49 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         }
 
         // Route to optimal playback engine
-        if (info.recommendedEngine === 'mpegts' && mpegts.isSupported() && videoRef.current) {
-          setActiveEngine('mpegts');
+        if (info.recommendedEngine === 'mpegts' && videoRef.current) {
           try {
-            const isFlv = info.extension === 'flv' || info.container.includes('FLV');
-            const player = mpegts.createPlayer(
-              {
-                type: isFlv ? 'flv' : 'mpegts',
-                url: videoSrc,
-                isLive: false
-              },
-              {
-                enableWorker: false,
-                lazyLoad: false
-              }
-            );
-            mpegtsPlayerRef.current = player;
-            player.attachMediaElement(videoRef.current);
-            player.on(mpegts.Events.ERROR, (_errType, errDetail) => {
-              if (sessionId !== activeLessonSessionRef.current) return;
-              console.warn('[VideoPlayer] mpegts.js error, escalating to Universal FFmpeg Engine:', errDetail);
-              destroyMpegtsPlayer();
-              if (!hasAttemptedFallbackRef.current) {
-                hasAttemptedFallbackRef.current = true;
-                runUniversalVideoConversion(fileObj, 'remux-audio-aac', sessionId);
-              }
-            });
-            player.load();
+            const { default: mpegtsLib } = await import('mpegts.js');
+            if (isCancelled || sessionId !== activeLessonSessionRef.current) return;
+
+            if (mpegtsLib.isSupported() && videoRef.current) {
+              setActiveEngine('mpegts');
+              const isFlv = info.extension === 'flv' || info.container.includes('FLV');
+              const player = mpegtsLib.createPlayer(
+                {
+                  type: isFlv ? 'flv' : 'mpegts',
+                  url: videoSrc,
+                  isLive: false
+                },
+                {
+                  enableWorker: false,
+                  lazyLoad: false
+                }
+              );
+              mpegtsPlayerRef.current = player;
+              player.attachMediaElement(videoRef.current);
+              player.on(mpegtsLib.Events.ERROR, (_errType, errDetail) => {
+                if (isCancelled || sessionId !== activeLessonSessionRef.current) return;
+                console.warn('[VideoPlayer] mpegts.js error, escalating to Universal FFmpeg Engine:', errDetail);
+                destroyMpegtsPlayer();
+                if (!hasAttemptedFallbackRef.current) {
+                  hasAttemptedFallbackRef.current = true;
+                  runUniversalVideoConversion(fileObj, 'remux-audio-aac', sessionId);
+                }
+              });
+              player.load();
+              return;
+            }
           } catch (err) {
             console.warn('[VideoPlayer] mpegts.js init error, escalating to FFmpeg:', err);
             destroyMpegtsPlayer();
-            hasAttemptedFallbackRef.current = true;
-            runUniversalVideoConversion(fileObj, 'remux-audio-aac', sessionId);
+            if (!isCancelled) {
+              hasAttemptedFallbackRef.current = true;
+              runUniversalVideoConversion(fileObj, 'remux-audio-aac', sessionId);
+            }
+            return;
           }
+          setActiveEngine('native');
         } else if (info.recommendedEngine === 'ffmpeg-audio-bridge') {
           // Hardware video plays instantly while FFmpeg decodes unsupported AC-3/DTS/TrueHD/WMA audio!
           const primaryAudio = info.audioTracks[0];
