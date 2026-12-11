@@ -1651,11 +1651,11 @@ export default function App() {
             <GraduationCap size={36} color="white" />
           </div>
 
-          <div>
+          <div style={{ width: '100%', minWidth: 0 }}>
             <h1 className="landing-title">
               Akhil Orbit Player <Sparkles size={20} style={{ color: 'var(--color-primary)', flexShrink: 0 }} />
             </h1>
-            <p style={{ color: 'var(--text-secondary)', marginTop: '8px', fontSize: '0.95rem', lineHeight: '1.5' }}>
+            <p style={{ color: 'var(--text-secondary)', marginTop: '8px', fontSize: '0.95rem', lineHeight: '1.5', overflowWrap: 'anywhere' }}>
               Load, play, and organize course contents directly from your local folders. Fast, private, and fully offline.
             </p>
             <div style={{ marginTop: '12px' }}>
@@ -1693,7 +1693,7 @@ export default function App() {
           </div>
 
           {/* Directory Selectors */}
-          <div style={{ display: 'flex', flexDirection: 'column', width: '100%', gap: '12px', marginTop: '8px' }}>
+          <div className="landing-actions">
             <button
               onClick={handleSelectDirectory}
               style={{
