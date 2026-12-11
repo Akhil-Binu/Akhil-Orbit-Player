@@ -1047,30 +1047,60 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isPlaying, isFullscreen, isMuted, isSubtitlesOn, duration, selectedAudioTrackId, allAudioTracks, activeAudioTrack]);
 
-  // Hide controls after 2.5s of mouse inactivity
+  // Keep bottom control bar persistently visible in standard/cinema view (like docked YouTube player);
+  // auto-hide after 3s of idle mouse ONLY inside true Fullscreen when no menus/scrubbing are active.
   useEffect(() => {
-    let timeout: any;
+    const anyMenuOpen =
+      showSpeedMenu || showAudioMenu || showSubtitleMenu || showQualityMenu || showCastMenu || showCodecInfoModal;
+
+    if (!isFullscreen || !isPlaying || isHoveringTimeline || isScrubbing || anyMenuOpen) {
+      setShowControls(true);
+      return;
+    }
+
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    const scheduleHide = () => {
+      if (timeout) clearTimeout(timeout);
+      timeout = setTimeout(() => setShowControls(false), 3000);
+    };
+
     const handleMouseMove = () => {
       setShowControls(true);
-      clearTimeout(timeout);
-      if (isPlaying && !isHoveringTimeline && !isScrubbing) {
-        timeout = setTimeout(() => setShowControls(false), 2500);
+      scheduleHide();
+    };
+
+    const handleMouseLeave = () => {
+      if (isFullscreen && isPlaying && !isScrubbing && !anyMenuOpen) {
+        setShowControls(false);
       }
     };
 
+    scheduleHide();
     const container = containerRef.current;
     if (container) {
       container.addEventListener('mousemove', handleMouseMove);
-      container.addEventListener('mouseleave', () => isPlaying && !isScrubbing && setShowControls(false));
+      container.addEventListener('mouseleave', handleMouseLeave);
     }
 
     return () => {
       if (container) {
         container.removeEventListener('mousemove', handleMouseMove);
+        container.removeEventListener('mouseleave', handleMouseLeave);
       }
-      clearTimeout(timeout);
+      if (timeout) clearTimeout(timeout);
     };
-  }, [isPlaying, isHoveringTimeline, isScrubbing]);
+  }, [
+    isFullscreen,
+    isPlaying,
+    isHoveringTimeline,
+    isScrubbing,
+    showSpeedMenu,
+    showAudioMenu,
+    showSubtitleMenu,
+    showQualityMenu,
+    showCastMenu,
+    showCodecInfoModal
+  ]);
 
   const togglePlay = () => {
     if (!videoRef.current) return;
@@ -3083,6 +3113,26 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           zIndex: 10
         }}>
           {resumeNotice}
+        </div>
+      )}
+
+      {/* Subtle Fullscreen-only slim bottom progress line when controls auto-hide */}
+      {!showControls && isFullscreen && duration > 0 && (
+        <div style={{
+          position: 'absolute',
+          left: 0,
+          right: 0,
+          bottom: 0,
+          height: '3px',
+          background: 'rgba(255, 255, 255, 0.16)',
+          zIndex: 5,
+          pointerEvents: 'none'
+        }}>
+          <div style={{
+            width: `${Math.min(100, Math.max(0, (currentTimeState / duration) * 100))}%`,
+            height: '100%',
+            background: 'linear-gradient(90deg, #6366f1 0%, #ec4899 55%, #ef4444 100%)'
+          }} />
         </div>
       )}
 
