@@ -2362,8 +2362,18 @@ export default function App() {
                   }}
                 >
                   <MonitorPause size={14} />
-                  <span className="app-topbar-label">
-                    {autoPauseOnBlur ? 'Auto-Pause' : 'Auto-Pause Off'}
+                  <span className="app-topbar-label">Auto-Pause</span>
+                  <span style={{
+                    fontSize: '0.66rem',
+                    fontWeight: 700,
+                    lineHeight: 1.2,
+                    padding: '1px 5px',
+                    borderRadius: '5px',
+                    background: autoPauseOnBlur ? 'rgba(245, 158, 11, 0.24)' : 'rgba(255, 255, 255, 0.08)',
+                    color: autoPauseOnBlur ? '#fde68a' : '#a1a1aa',
+                    letterSpacing: '0.03em'
+                  }}>
+                    {autoPauseOnBlur ? 'ON' : 'OFF'}
                   </span>
                 </button>
               )}

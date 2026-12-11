@@ -940,6 +940,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     if (videoRef.current) {
       videoRef.current.playbackRate = playbackRate;
       videoRef.current.muted = isMuted;
+      if (videoRef.current.readyState >= 1) {
+        const d = videoRef.current.duration;
+        if (Number.isFinite(d) && d > 0) {
+          setDuration(d);
+        }
+      }
     }
   }, [videoSrc, lessonPath]);
 
@@ -1049,20 +1055,36 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isPlaying, isFullscreen, isMuted, isSubtitlesOn, duration, selectedAudioTrackId, allAudioTracks, activeAudioTrack]);
 
+  const autoPauseOnBlurRef = useRef(autoPauseOnBlur);
+  const isInPiPRef = useRef(isInPiP);
+  const isSecondScreenOpenRef = useRef(isSecondScreenOpen);
+  const activeAudioUrlRef = useRef(activeAudioTrack?.url);
+  const wasWindowActiveRef = useRef(
+    typeof document !== 'undefined' ? (!document.hidden && document.hasFocus()) : true
+  );
+
+  useEffect(() => { autoPauseOnBlurRef.current = autoPauseOnBlur; }, [autoPauseOnBlur]);
+  useEffect(() => { isInPiPRef.current = isInPiP; }, [isInPiP]);
+  useEffect(() => { isSecondScreenOpenRef.current = isSecondScreenOpen; }, [isSecondScreenOpen]);
+  useEffect(() => { activeAudioUrlRef.current = activeAudioTrack?.url; }, [activeAudioTrack?.url]);
+
   // Auto-pause video when switching browser tabs or focusing another window (controlled from top header toggle)
   useEffect(() => {
     if (!autoPauseOnBlur) return;
 
-    const pauseOnAway = () => {
-      // Keep playing if user explicitly moved video to PiP or a Second-Screen Cast window
-      if (isInPiP || isSecondScreenOpen) return;
-      const v = videoRef.current;
-      if (!v || v.paused) return;
+    wasWindowActiveRef.current = !document.hidden && document.hasFocus();
 
-      v.pause();
-      if (audioRef.current && activeAudioTrack?.url) {
-        audioRef.current.pause();
-      }
+    const triggerAutoPause = () => {
+      if (!autoPauseOnBlurRef.current) return;
+      if (isInPiPRef.current || isSecondScreenOpenRef.current) return;
+      const v = videoRef.current;
+      const a = audioRef.current;
+      const isVideoPlaying = !!(v && !v.paused && !v.ended);
+      const isAudioPlaying = !!(a && activeAudioUrlRef.current && !a.paused && !a.ended);
+      if (!isVideoPlaying && !isAudioPlaying) return;
+
+      if (v && !v.paused) v.pause();
+      if (a && !a.paused) a.pause();
       setIsPlaying(false);
       setResumeNotice('Auto-paused (switched tab/window)');
       setTimeout(() => setResumeNotice(''), 3000);
@@ -1070,22 +1092,61 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
     const handleVisibilityChange = () => {
       if (document.hidden || document.visibilityState === 'hidden') {
-        pauseOnAway();
+        wasWindowActiveRef.current = false;
+        triggerAutoPause();
+      } else {
+        wasWindowActiveRef.current = document.hasFocus();
       }
     };
 
     const handleWindowBlur = () => {
-      pauseOnAway();
+      wasWindowActiveRef.current = false;
+      triggerAutoPause();
+    };
+
+    const handleWindowFocus = () => {
+      wasWindowActiveRef.current = !document.hidden;
+    };
+
+    const handleFocusOut = () => {
+      window.setTimeout(() => {
+        if (!document.hasFocus()) {
+          wasWindowActiveRef.current = false;
+          triggerAutoPause();
+        }
+      }, 60);
+    };
+
+    const handlePageHide = () => {
+      wasWindowActiveRef.current = false;
+      triggerAutoPause();
     };
 
     document.addEventListener('visibilitychange', handleVisibilityChange);
+    document.addEventListener('focusout', handleFocusOut);
     window.addEventListener('blur', handleWindowBlur);
+    window.addEventListener('focus', handleWindowFocus);
+    window.addEventListener('pagehide', handlePageHide);
+
+    const focusPoll = window.setInterval(() => {
+      const activeNow = !document.hidden && document.hasFocus();
+      if (wasWindowActiveRef.current && !activeNow) {
+        wasWindowActiveRef.current = false;
+        triggerAutoPause();
+      } else if (activeNow) {
+        wasWindowActiveRef.current = true;
+      }
+    }, 250);
 
     return () => {
       document.removeEventListener('visibilitychange', handleVisibilityChange);
+      document.removeEventListener('focusout', handleFocusOut);
       window.removeEventListener('blur', handleWindowBlur);
+      window.removeEventListener('focus', handleWindowFocus);
+      window.removeEventListener('pagehide', handlePageHide);
+      window.clearInterval(focusPoll);
     };
-  }, [autoPauseOnBlur, isInPiP, isSecondScreenOpen, activeAudioTrack?.url]);
+  }, [autoPauseOnBlur]);
 
   // Keep bottom control bar persistently visible in standard/cinema view (like docked YouTube player);
   // auto-hide after 3s of idle mouse ONLY inside true Fullscreen when no menus/scrubbing are active.
@@ -2125,9 +2186,26 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     }
   };
 
+  const handleDurationChange = () => {
+    if (!videoRef.current) return;
+    const videoDuration = videoRef.current.duration;
+    if (!Number.isFinite(videoDuration) || videoDuration === Infinity) {
+      setIsLiveStream(true);
+      setDuration(0);
+    } else if (videoDuration > 0) {
+      setDuration(videoDuration);
+      streamingAudioBridgeRef.current?.setDuration(videoDuration);
+    }
+  };
+
   const handleTimeUpdate = () => {
     if (!videoRef.current) return;
     const time = videoRef.current.currentTime;
+    const videoDur = videoRef.current.duration;
+    if (Number.isFinite(videoDur) && videoDur > 0 && Math.abs(videoDur - duration) > 0.25) {
+      setDuration(videoDur);
+      streamingAudioBridgeRef.current?.setDuration(videoDur);
+    }
     setCurrentTimeState(time);
     onTimeUpdate(time);
     streamingAudioBridgeRef.current?.notifyTime(time);
@@ -2345,6 +2423,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           onClick={togglePlay}
           onDoubleClick={toggleFullscreen}
           onLoadedMetadata={handleLoadedMetadata}
+          onDurationChange={handleDurationChange}
           onTimeUpdate={handleTimeUpdate}
           onEnded={handleVideoEnded}
           onError={handleVideoMediaError}
