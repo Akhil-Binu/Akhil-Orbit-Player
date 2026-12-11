@@ -1,7 +1,7 @@
 import React, { useRef, useState, useEffect, useMemo, useCallback } from 'react';
 import { 
   Play, Pause, Volume2, VolumeX, Maximize, Minimize, 
-  Settings, Bookmark, RotateCcw, ChevronRight, ChevronDown,
+  Settings, Bookmark, RotateCcw, ChevronLeft, ChevronRight, ChevronDown, Minus, Plus,
   Headphones, Check, Upload, CheckCircle2, Cpu, Info, X, RefreshCw, AlertTriangle, Radio, Sliders,
   Cast, PictureInPicture2, MonitorUp, Tv
 } from 'lucide-react';
@@ -1521,14 +1521,18 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     setIsMuted(newVol === 0);
   };
 
-  const changeSpeed = (rate: number) => {
-    if (!videoRef.current) return;
-    videoRef.current.playbackRate = rate;
-    if (audioRef.current) {
-      audioRef.current.playbackRate = rate;
+  const changeSpeed = (rate: number, closeMenu: boolean = false) => {
+    const clamped = Math.round(Math.min(4, Math.max(0.25, rate)) * 100) / 100;
+    if (videoRef.current) {
+      videoRef.current.playbackRate = clamped;
     }
-    setPlaybackRate(rate);
-    setShowSpeedMenu(false);
+    if (audioRef.current) {
+      audioRef.current.playbackRate = clamped;
+    }
+    setPlaybackRate(clamped);
+    if (closeMenu) {
+      setShowSpeedMenu(false);
+    }
   };
 
   const handleSelectAudioTrack = async (trackId: string) => {
@@ -2181,7 +2185,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     }
   };
 
-  const speeds = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3];
+  const speeds = [1.0, 1.25, 1.5, 2.0, 3.0];
 
   return (
     <div 
@@ -4281,55 +4285,213 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   }}
                 >
                   <Settings size={14} />
-                  <span>{playbackRate}x</span>
+                  <span>{Number(playbackRate.toFixed(2))}x</span>
                 </button>
 
-                {/* Speed Popover Menu */}
+                {/* YouTube-Style Custom Playback Speed Popover */}
                 {showSpeedMenu && (
                   <div
                     className="player-menu-popover vp-popover"
                     onClick={(e) => e.stopPropagation()}
                     style={{
                       position: 'absolute',
-                      bottom: '36px',
+                      bottom: '40px',
                       right: 0,
-                      backgroundColor: 'rgba(20, 20, 25, 0.95)',
-                      border: '1px solid rgba(255,255,255,0.1)',
-                      borderRadius: '8px',
-                      padding: '6px',
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: '2px',
-                      width: '90px',
-                      zIndex: 20,
-                      boxShadow: '0 4px 12px rgba(0,0,0,0.5)',
-                      backdropFilter: 'blur(8px)'
+                      backgroundColor: 'rgba(18, 19, 26, 0.94)',
+                      border: '1px solid rgba(255, 255, 255, 0.14)',
+                      borderRadius: '14px',
+                      width: '320px',
+                      zIndex: 35,
+                      boxShadow: '0 14px 40px rgba(0, 0, 0, 0.72)',
+                      backdropFilter: 'blur(20px)',
+                      WebkitBackdropFilter: 'blur(20px)',
+                      overflow: 'hidden',
+                      animation: 'fadeIn 0.15s ease-out'
                     }}
                   >
-                    <div style={{ fontSize: '0.7rem', padding: '4px 8px', color: 'rgba(255,255,255,0.4)', borderBottom: '1px solid rgba(255,255,255,0.05)' }}>
-                      Speed
-                    </div>
-                    {speeds.map(rate => (
+                    {/* Header Row */}
+                    <div style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '8px',
+                      padding: '11px 14px',
+                      borderBottom: '1px solid rgba(255, 255, 255, 0.14)'
+                    }}>
                       <button
-                        key={rate}
-                        onClick={() => changeSpeed(rate)}
+                        onClick={() => setShowSpeedMenu(false)}
+                        title="Close playback speed"
                         style={{
                           background: 'none',
                           border: 'none',
-                          color: playbackRate === rate ? 'var(--color-primary)' : 'white',
+                          color: '#ffffff',
                           cursor: 'pointer',
-                          padding: '4px 8px',
-                          fontSize: '0.78rem',
-                          textAlign: 'left',
-                          borderRadius: '4px',
-                          fontWeight: playbackRate === rate ? 600 : 400
+                          padding: '2px',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          borderRadius: '6px'
                         }}
-                        onMouseEnter={(e) => e.currentTarget.style.backgroundColor = 'rgba(255,255,255,0.05)'}
-                        onMouseLeave={(e) => e.currentTarget.style.backgroundColor = 'transparent'}
                       >
-                        {rate}x
+                        <ChevronLeft size={18} />
                       </button>
-                    ))}
+                      <span style={{ fontSize: '0.9rem', fontWeight: 600, color: '#ffffff', letterSpacing: '-0.01em' }}>
+                        Playback speed
+                      </span>
+                    </div>
+
+                    {/* Body */}
+                    <div style={{
+                      padding: '14px 16px 14px 16px',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '14px'
+                    }}>
+                      {/* Centered Live Speed Value */}
+                      <div style={{
+                        textAlign: 'center',
+                        fontSize: '1.28rem',
+                        fontWeight: 700,
+                        color: '#ffffff',
+                        fontVariantNumeric: 'tabular-nums',
+                        letterSpacing: '-0.01em'
+                      }}>
+                        {playbackRate.toFixed(2)}x
+                      </div>
+
+                      {/* Minus / Slider / Plus Row */}
+                      <div style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '12px'
+                      }}>
+                        <button
+                          onClick={() => changeSpeed(playbackRate - 0.05)}
+                          disabled={playbackRate <= 0.25}
+                          title="Decrease speed by 0.05x"
+                          style={{
+                            width: '36px',
+                            height: '36px',
+                            borderRadius: '50%',
+                            background: 'rgba(255, 255, 255, 0.12)',
+                            border: '1px solid rgba(255, 255, 255, 0.08)',
+                            color: '#ffffff',
+                            cursor: playbackRate <= 0.25 ? 'not-allowed' : 'pointer',
+                            opacity: playbackRate <= 0.25 ? 0.4 : 1,
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            flexShrink: 0,
+                            transition: 'background 0.15s ease'
+                          }}
+                          onMouseEnter={(e) => {
+                            if (playbackRate > 0.25) e.currentTarget.style.background = 'rgba(255, 255, 255, 0.22)';
+                          }}
+                          onMouseLeave={(e) => {
+                            e.currentTarget.style.background = 'rgba(255, 255, 255, 0.12)';
+                          }}
+                        >
+                          <Minus size={16} strokeWidth={2.5} />
+                        </button>
+
+                        <input
+                          className="vp-speed-slider"
+                          type="range"
+                          aria-label="Playback speed"
+                          min={0.25}
+                          max={4}
+                          step={0.05}
+                          value={playbackRate}
+                          onChange={(e) => changeSpeed(parseFloat(e.target.value))}
+                          style={{
+                            flex: 1,
+                            background: `linear-gradient(to right, #ffffff ${((playbackRate - 0.25) / (4 - 0.25)) * 100}%, rgba(255, 255, 255, 0.28) ${((playbackRate - 0.25) / (4 - 0.25)) * 100}%)`
+                          }}
+                        />
+
+                        <button
+                          onClick={() => changeSpeed(playbackRate + 0.05)}
+                          disabled={playbackRate >= 4}
+                          title="Increase speed by 0.05x"
+                          style={{
+                            width: '36px',
+                            height: '36px',
+                            borderRadius: '50%',
+                            background: 'rgba(255, 255, 255, 0.12)',
+                            border: '1px solid rgba(255, 255, 255, 0.08)',
+                            color: '#ffffff',
+                            cursor: playbackRate >= 4 ? 'not-allowed' : 'pointer',
+                            opacity: playbackRate >= 4 ? 0.4 : 1,
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            flexShrink: 0,
+                            transition: 'background 0.15s ease'
+                          }}
+                          onMouseEnter={(e) => {
+                            if (playbackRate < 4) e.currentTarget.style.background = 'rgba(255, 255, 255, 0.22)';
+                          }}
+                          onMouseLeave={(e) => {
+                            e.currentTarget.style.background = 'rgba(255, 255, 255, 0.12)';
+                          }}
+                        >
+                          <Plus size={16} strokeWidth={2.5} />
+                        </button>
+                      </div>
+
+                      {/* Quick Preset Pill Row */}
+                      <div style={{
+                        display: 'grid',
+                        gridTemplateColumns: 'repeat(5, 1fr)',
+                        gap: '6px',
+                        alignItems: 'start',
+                        marginTop: '2px'
+                      }}>
+                        {speeds.map((rate) => {
+                          const isSelected = Math.abs(playbackRate - rate) < 0.001;
+                          return (
+                            <div
+                              key={rate}
+                              style={{
+                                display: 'flex',
+                                flexDirection: 'column',
+                                alignItems: 'center',
+                                gap: '4px'
+                              }}
+                            >
+                              <button
+                                onClick={() => changeSpeed(rate)}
+                                style={{
+                                  width: '100%',
+                                  padding: '8px 0',
+                                  borderRadius: '999px',
+                                  background: isSelected ? 'rgba(255, 255, 255, 0.26)' : 'rgba(255, 255, 255, 0.1)',
+                                  border: isSelected ? '1px solid rgba(255, 255, 255, 0.55)' : '1px solid rgba(255, 255, 255, 0.08)',
+                                  color: '#ffffff',
+                                  fontSize: '0.8rem',
+                                  fontWeight: isSelected ? 700 : 600,
+                                  cursor: 'pointer',
+                                  transition: 'all 0.15s ease',
+                                  fontVariantNumeric: 'tabular-nums'
+                                }}
+                                onMouseEnter={(e) => {
+                                  if (!isSelected) e.currentTarget.style.background = 'rgba(255, 255, 255, 0.18)';
+                                }}
+                                onMouseLeave={(e) => {
+                                  if (!isSelected) e.currentTarget.style.background = 'rgba(255, 255, 255, 0.1)';
+                                }}
+                              >
+                                {rate === 1 || rate === 2 || rate === 3 ? rate.toFixed(1) : rate}
+                              </button>
+                              {rate === 1 && (
+                                <span style={{ fontSize: '0.68rem', color: 'rgba(255, 255, 255, 0.7)', fontWeight: 500 }}>
+                                  Normal
+                                </span>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
                   </div>
                 )}
               </div>
