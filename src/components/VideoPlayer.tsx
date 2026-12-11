@@ -150,6 +150,13 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const [volume, setVolume] = useState(1);
   const [isMuted, setIsMuted] = useState(false);
   const [playbackRate, setPlaybackRate] = useState(1);
+  const [showRemainingTime, setShowRemainingTime] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('orbit_show_remaining_time') === 'true';
+    } catch {
+      return false;
+    }
+  });
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showControls, setShowControls] = useState(true);
   const [showSpeedMenu, setShowSpeedMenu] = useState(false);
@@ -3425,16 +3432,52 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                     LIVE
                   </button>
                 ) : (
-                  <span style={{ 
-                    fontSize: '0.8rem', 
-                    color: 'rgba(255, 255, 255, 0.7)', 
-                    fontVariationSettings: '"tnum" 1', 
-                    minWidth: '45px', 
-                    userSelect: 'none',
-                    fontWeight: 500
-                  }}>
-                    {formatTime(duration)}
-                  </span>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setShowRemainingTime(prev => {
+                        const next = !prev;
+                        try {
+                          localStorage.setItem('orbit_show_remaining_time', String(next));
+                        } catch {
+                          // ignore
+                        }
+                        return next;
+                      });
+                    }}
+                    title={showRemainingTime ? 'Remaining time — click to show full duration' : 'Full duration — click to show remaining time'}
+                    aria-label={showRemainingTime ? 'Remaining time — click to show full duration' : 'Full duration — click to show remaining time'}
+                    style={{
+                      background: showRemainingTime ? 'rgba(255, 255, 255, 0.08)' : 'none',
+                      border: '1px solid transparent',
+                      borderColor: showRemainingTime ? 'rgba(255, 255, 255, 0.14)' : 'transparent',
+                      borderRadius: '6px',
+                      padding: '2px 6px',
+                      fontSize: '0.8rem',
+                      color: showRemainingTime ? '#ffffff' : 'rgba(255, 255, 255, 0.78)',
+                      fontVariationSettings: '"tnum" 1',
+                      fontVariantNumeric: 'tabular-nums',
+                      minWidth: '52px',
+                      textAlign: 'center',
+                      cursor: 'pointer',
+                      userSelect: 'none',
+                      fontWeight: 500,
+                      transition: 'background 0.15s ease, color 0.15s ease'
+                    }}
+                    onMouseEnter={(e) => {
+                      e.currentTarget.style.background = 'rgba(255, 255, 255, 0.12)';
+                      e.currentTarget.style.color = '#ffffff';
+                    }}
+                    onMouseLeave={(e) => {
+                      e.currentTarget.style.background = showRemainingTime ? 'rgba(255, 255, 255, 0.08)' : 'transparent';
+                      e.currentTarget.style.color = showRemainingTime ? '#ffffff' : 'rgba(255, 255, 255, 0.78)';
+                    }}
+                  >
+                    {showRemainingTime
+                      ? `-${formatTime(Math.max(0, duration - currentTimeState))}`
+                      : formatTime(duration)}
+                  </button>
                 )}
               </div>
             );
