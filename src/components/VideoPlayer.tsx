@@ -2238,6 +2238,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   return (
     <div 
       ref={containerRef}
+      className="vp-container"
       style={{
         position: 'relative',
         width: '100%',
@@ -3632,8 +3633,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                     cursor: 'pointer',
                     display: 'flex',
                     alignItems: 'center',
-                    padding: '4px 2px',
-                    marginLeft: '-3px',
+                    padding: '4px 3px',
+                    marginLeft: '0px',
                     borderRadius: '3px',
                     transition: 'color 0.2s'
                   }}

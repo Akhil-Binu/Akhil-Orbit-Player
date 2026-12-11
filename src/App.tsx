@@ -86,27 +86,27 @@ export default function App() {
   const [bookmarks, setBookmarks] = useState<VideoBookmark[]>([]);
   const [videoCurrentTime, setVideoCurrentTime] = useState<number>(0);
   
-  // Layout states (auto-collapse drawers on mobile/tablet so main player gets full width)
+  // Layout states (auto-collapse drawers on mobile/tablet <= 1180px so main player gets full width)
   const [isSidebarOpen, setIsSidebarOpen] = useState<boolean>(() => {
-    if (typeof window !== 'undefined') return window.innerWidth > 1024;
+    if (typeof window !== 'undefined') return window.innerWidth > 1180;
     return true;
   });
   const [isRightPanelOpen, setIsRightPanelOpen] = useState<boolean>(() => {
-    if (typeof window !== 'undefined' && window.innerWidth <= 1024) return false;
+    if (typeof window !== 'undefined' && window.innerWidth <= 1180) return false;
     const saved = localStorage.getItem('orbit_show_right_panel');
     return saved !== null ? saved === 'true' : true;
   });
   const [rightPanelTab, setRightPanelTab] = useState<'notes' | 'bookmarks'>('notes');
 
   useEffect(() => {
-    if (typeof window === 'undefined' || window.innerWidth > 1024) {
+    if (typeof window === 'undefined' || window.innerWidth > 1180) {
       localStorage.setItem('orbit_show_right_panel', String(isRightPanelOpen));
     }
   }, [isRightPanelOpen]);
 
-  // Auto-collapse drawers if viewport shrinks below tablet breakpoint
+  // Auto-collapse drawers if viewport shrinks to tablet/mobile width
   useEffect(() => {
-    const mq = window.matchMedia('(max-width: 1024px)');
+    const mq = window.matchMedia('(max-width: 1180px)');
     const handleChange = (e: MediaQueryListEvent) => {
       if (e.matches) {
         setIsSidebarOpen(false);
@@ -2097,7 +2097,7 @@ export default function App() {
               currentLesson={currentLesson}
               onSelectLesson={(lesson) => {
                 loadLesson(lesson);
-                if (typeof window !== 'undefined' && window.innerWidth <= 1024) {
+                if (typeof window !== 'undefined' && window.innerWidth <= 1180) {
                   setIsSidebarOpen(false);
                 }
               }}
@@ -2118,7 +2118,7 @@ export default function App() {
               onClick={() => {
                 setIsSidebarOpen(prev => {
                   const next = !prev;
-                  if (next && typeof window !== 'undefined' && window.innerWidth <= 1024) {
+                  if (next && typeof window !== 'undefined' && window.innerWidth <= 1180) {
                     setIsRightPanelOpen(false);
                   }
                   return next;
@@ -2326,7 +2326,7 @@ export default function App() {
                 onClick={() => {
                   setIsRightPanelOpen(prev => {
                     const next = !prev;
-                    if (next && typeof window !== 'undefined' && window.innerWidth <= 1024) {
+                    if (next && typeof window !== 'undefined' && window.innerWidth <= 1180) {
                       setIsSidebarOpen(false);
                     }
                     return next;
