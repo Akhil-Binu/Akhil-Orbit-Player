@@ -224,13 +224,29 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const [isSecondScreenOpen, setIsSecondScreenOpen] = useState<boolean>(false);
   const secondScreenWinRef = useRef<Window | null>(null);
 
-  // Stable refs for live audio properties so callbacks never trigger effect restarts
+  // Stable refs for live audio & auto-pause state so callbacks never trigger effect restarts
   const volumeRef = useRef(volume);
   const isMutedRef = useRef(isMuted);
   const audioSyncOffsetRef = useRef(audioSyncOffset);
+  const autoPauseOnBlurRef = useRef(autoPauseOnBlur);
+  const isInPiPRef = useRef(isInPiP);
+  const isSecondScreenOpenRef = useRef(isSecondScreenOpen);
+  const activeAudioUrlRef = useRef<string | undefined>(undefined);
+  const isScrubbingRef = useRef(isScrubbing);
+  const autoPausedWhileAwayRef = useRef(false);
+  const wasFocusedRef = useRef(typeof document !== 'undefined' ? document.hasFocus() : true);
+  const userPausedRef = useRef(false);
+  const backgroundAudioOnlyRef = useRef(false);
+  const browserPausedVideoInBackgroundRef = useRef(false);
+  const suppressNextAudioResyncRef = useRef(false);
+
   useEffect(() => { volumeRef.current = volume; }, [volume]);
   useEffect(() => { isMutedRef.current = isMuted; }, [isMuted]);
   useEffect(() => { audioSyncOffsetRef.current = audioSyncOffset; }, [audioSyncOffset]);
+  useEffect(() => { autoPauseOnBlurRef.current = autoPauseOnBlur; }, [autoPauseOnBlur]);
+  useEffect(() => { isInPiPRef.current = isInPiP; }, [isInPiP]);
+  useEffect(() => { isSecondScreenOpenRef.current = isSecondScreenOpen; }, [isSecondScreenOpen]);
+  useEffect(() => { isScrubbingRef.current = isScrubbing; }, [isScrubbing]);
 
   const effectiveVideoSrc = transcodedVideoUrl || videoSrc;
 
@@ -403,14 +419,17 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           const v = videoRef.current;
           const a = audioRef.current;
           if (!v || !a) return;
-          const rawTarget = Math.max(0, v.currentTime + audioSyncOffsetRef.current);
+          const isBgAudioMode = backgroundAudioOnlyRef.current;
+          const rawTarget = isBgAudioMode
+            ? a.currentTime
+            : Math.max(0, v.currentTime + audioSyncOffsetRef.current);
           if (rawTarget >= chunkStart - 0.5 && rawTarget <= chunkEnd + 0.5) {
             v.muted = true;
             a.playbackRate = v.playbackRate;
             a.volume = isMutedRef.current ? 0 : volumeRef.current;
             a.muted = isMutedRef.current;
             const snappedT = snapAudioTimeToBuffered(a, rawTarget);
-            if (Math.abs(a.currentTime - snappedT) > 0.35 || a.paused) {
+            if ((!isBgAudioMode && Math.abs(a.currentTime - snappedT) > 0.35) || a.paused) {
               try {
                 a.currentTime = snappedT;
               } catch {
@@ -422,7 +441,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               !isInPiPRef.current &&
               !isSecondScreenOpenRef.current &&
               (document.hidden || document.visibilityState === 'hidden' || !document.hasFocus());
-            if (!v.paused && a.paused && !isAwayWithAutoPause) {
+            const shouldPlayAudio = (!v.paused || isBgAudioMode) && !userPausedRef.current;
+            if (shouldPlayAudio && a.paused && !isAwayWithAutoPause) {
               a.play().catch(e => console.log('Streaming audio resume err:', e));
             }
           }
@@ -904,7 +924,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           } catch {
             // ignore until metadata loads
           }
-          if (!v.paused) {
+          const isAwayWithAutoPause =
+            autoPauseOnBlurRef.current &&
+            !isInPiPRef.current &&
+            !isSecondScreenOpenRef.current &&
+            (document.hidden || document.visibilityState === 'hidden' || !document.hasFocus());
+          if ((!v.paused || backgroundAudioOnlyRef.current) && !userPausedRef.current && !isAwayWithAutoPause) {
             a.play().catch(err => console.log('Audio bind play err:', err));
           }
         }
@@ -936,6 +961,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     setCountdown(8);
     setIsCountdownActive(false);
     audioBridgeAutoRetryRef.current = 0;
+    userPausedRef.current = false;
+    backgroundAudioOnlyRef.current = false;
+    browserPausedVideoInBackgroundRef.current = false;
+    suppressNextAudioResyncRef.current = false;
     if (audioRef.current) {
       audioRef.current.pause();
       audioRef.current.removeAttribute('src');
@@ -998,8 +1027,13 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   // Keyboard shortcut listeners
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      // Ignore browser/OS modifier shortcuts (Ctrl+K, Ctrl+L, Ctrl+R, Alt+Space, etc.)
+      if (e.ctrlKey || e.metaKey || e.altKey) {
+        return;
+      }
       // Ignore if user is typing in notes/bookmarks
-      if (document.activeElement?.tagName === 'INPUT' || document.activeElement?.tagName === 'TEXTAREA') {
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (activeEl?.tagName === 'INPUT' || activeEl?.tagName === 'TEXTAREA' || activeEl?.isContentEditable) {
         return;
       }
       
@@ -1060,25 +1094,68 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isPlaying, isFullscreen, isMuted, isSubtitlesOn, duration, selectedAudioTrackId, allAudioTracks, activeAudioTrack]);
 
-  const autoPauseOnBlurRef = useRef(autoPauseOnBlur);
-  const isInPiPRef = useRef(isInPiP);
-  const isSecondScreenOpenRef = useRef(isSecondScreenOpen);
-  const autoPausedWhileAwayRef = useRef(false);
-  const wasFocusedRef = useRef(typeof document !== 'undefined' ? document.hasFocus() : true);
-
-  useEffect(() => { autoPauseOnBlurRef.current = autoPauseOnBlur; }, [autoPauseOnBlur]);
-  useEffect(() => { isInPiPRef.current = isInPiP; }, [isInPiP]);
-  useEffect(() => { isSecondScreenOpenRef.current = isSecondScreenOpen; }, [isSecondScreenOpen]);
+  useEffect(() => {
+    activeAudioUrlRef.current = activeAudioTrack?.url;
+  }, [activeAudioTrack?.url]);
 
   // Auto-pause video & bridged audio when switching browser tabs or focusing another window (controlled from top header toggle)
   useEffect(() => {
     autoPauseOnBlurRef.current = autoPauseOnBlur;
+
     if (!autoPauseOnBlur) {
       autoPausedWhileAwayRef.current = false;
-      return;
+
+      // Auto-Pause OFF: if Chrome paused a muted/audio-less <video> while the tab was hidden
+      // (e.g. during bridged audio or muted playback), seamlessly resync & resume <video> on return.
+      const handleVisibleRecovery = () => {
+        if (autoPauseOnBlurRef.current) return;
+        if (document.hidden || document.visibilityState === 'hidden') return;
+        const v = videoRef.current;
+        const a = audioRef.current;
+        if (!v || v.ended || userPausedRef.current) {
+          backgroundAudioOnlyRef.current = false;
+          browserPausedVideoInBackgroundRef.current = false;
+          return;
+        }
+
+        if (backgroundAudioOnlyRef.current) {
+          backgroundAudioOnlyRef.current = false;
+          if (a && !a.paused && !a.ended) {
+            const targetVideoTime = Math.max(0, a.currentTime - audioSyncOffsetRef.current);
+            if (Math.abs(v.currentTime - targetVideoTime) > 0.15) {
+              suppressNextAudioResyncRef.current = true;
+              try {
+                v.currentTime = targetVideoTime;
+              } catch {
+                suppressNextAudioResyncRef.current = false;
+              }
+            }
+            v.play().catch(() => {});
+            setIsPlaying(true);
+          } else if (v.paused) {
+            v.play().catch(() => {});
+          }
+          return;
+        }
+
+        if (browserPausedVideoInBackgroundRef.current) {
+          browserPausedVideoInBackgroundRef.current = false;
+          if (v.paused) {
+            v.play().catch(() => {});
+          }
+        }
+      };
+
+      document.addEventListener('visibilitychange', handleVisibleRecovery);
+      return () => {
+        document.removeEventListener('visibilitychange', handleVisibleRecovery);
+      };
     }
 
+    backgroundAudioOnlyRef.current = false;
+    browserPausedVideoInBackgroundRef.current = false;
     wasFocusedRef.current = document.hasFocus();
+    let focusOutTimer: number | null = null;
 
     const triggerAutoPause = () => {
       if (!autoPauseOnBlurRef.current) return;
@@ -1089,6 +1166,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       const isAudioPlaying = !!(a && !a.paused && !a.ended);
       if (!isVideoPlaying && !isAudioPlaying) return;
 
+      backgroundAudioOnlyRef.current = false;
+      browserPausedVideoInBackgroundRef.current = false;
       if (v && !v.paused) v.pause();
       if (a && !a.paused) a.pause();
       setIsPlaying(false);
@@ -1128,7 +1207,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     };
 
     const handleFocusOut = () => {
-      window.setTimeout(() => {
+      if (focusOutTimer !== null) {
+        window.clearTimeout(focusOutTimer);
+      }
+      focusOutTimer = window.setTimeout(() => {
+        focusOutTimer = null;
         if (!document.hasFocus()) {
           wasFocusedRef.current = false;
           triggerAutoPause();
@@ -1168,9 +1251,56 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       window.removeEventListener('blur', handleWindowBlur);
       window.removeEventListener('focus', handleWindowFocus);
       window.removeEventListener('pagehide', handlePageHide);
+      if (focusOutTimer !== null) {
+        window.clearTimeout(focusOutTimer);
+      }
       window.clearInterval(focusPoll);
     };
   }, [autoPauseOnBlur]);
+
+  // Wire OS / browser Media Session play/pause actions so user-initiated background pauses
+  // (e.g., headphone button, keyboard media key, Chrome media control) are always respected.
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    const ms = navigator.mediaSession;
+    try {
+      ms.setActionHandler('pause', () => {
+        userPausedRef.current = true;
+        backgroundAudioOnlyRef.current = false;
+        browserPausedVideoInBackgroundRef.current = false;
+        if (videoRef.current && !videoRef.current.paused) videoRef.current.pause();
+        if (audioRef.current && !audioRef.current.paused) audioRef.current.pause();
+        setIsPlaying(false);
+      });
+      ms.setActionHandler('play', () => {
+        userPausedRef.current = false;
+        const v = videoRef.current;
+        const a = audioRef.current;
+        const isHidden = document.hidden || document.visibilityState === 'hidden';
+        if (autoPauseOnBlurRef.current && !isInPiPRef.current && !isSecondScreenOpenRef.current && isHidden) {
+          return;
+        }
+        if (isHidden && activeAudioUrlRef.current && a && a.dataset.boundSrc) {
+          backgroundAudioOnlyRef.current = true;
+          a.play().then(() => setIsPlaying(true)).catch(() => {});
+          return;
+        }
+        backgroundAudioOnlyRef.current = false;
+        browserPausedVideoInBackgroundRef.current = false;
+        v?.play().then(() => setIsPlaying(true)).catch(() => {});
+      });
+    } catch {
+      // Some browsers restrict specific MediaSession handlers
+    }
+    return () => {
+      try {
+        ms.setActionHandler('pause', null);
+        ms.setActionHandler('play', null);
+      } catch {
+        // ignore
+      }
+    };
+  }, []);
 
   // Keep bottom control bar persistently visible in standard/cinema view (like docked YouTube player);
   // auto-hide after 3s of idle mouse ONLY inside true Fullscreen when no menus/scrubbing are active.
@@ -1229,13 +1359,24 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
   const togglePlay = () => {
     if (!videoRef.current) return;
-    if (!videoRef.current.paused) {
-      videoRef.current.pause();
+    const currentlyPlaying =
+      !videoRef.current.paused ||
+      (backgroundAudioOnlyRef.current && !!audioRef.current && !audioRef.current.paused);
+    if (currentlyPlaying) {
+      userPausedRef.current = true;
+      backgroundAudioOnlyRef.current = false;
+      browserPausedVideoInBackgroundRef.current = false;
+      if (!videoRef.current.paused) {
+        videoRef.current.pause();
+      }
       if (audioRef.current && !audioRef.current.paused) {
         audioRef.current.pause();
       }
       setIsPlaying(false);
     } else {
+      userPausedRef.current = false;
+      backgroundAudioOnlyRef.current = false;
+      browserPausedVideoInBackgroundRef.current = false;
       videoRef.current
         .play()
         .then(() => {
@@ -1511,6 +1652,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     const newTime = fraction * duration;
 
     wasPlayingBeforeScrubRef.current = isPlaying;
+    isScrubbingRef.current = true;
+    backgroundAudioOnlyRef.current = false;
+    browserPausedVideoInBackgroundRef.current = false;
     if (isPlaying && videoRef.current) {
       videoRef.current.pause();
       if (audioRef.current && activeAudioTrack.url) {
@@ -1575,6 +1719,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     };
 
     const handleGlobalMouseUp = () => {
+      isScrubbingRef.current = false;
       setIsScrubbing(false);
       setIsPreciseSeeking(false);
       if (videoRef.current) {
@@ -1582,6 +1727,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       }
 
       if (wasPlayingBeforeScrubRef.current && videoRef.current) {
+        userPausedRef.current = false;
         videoRef.current.play().catch(err => console.log('Playback error after scrub:', err));
         if (audioRef.current && activeAudioTrack.url) {
           audioRef.current.play().catch(err => console.log('Audio playback error after scrub:', err));
@@ -1631,6 +1777,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     const newTime = fraction * duration;
 
     wasPlayingBeforeScrubRef.current = isPlaying;
+    isScrubbingRef.current = true;
+    backgroundAudioOnlyRef.current = false;
+    browserPausedVideoInBackgroundRef.current = false;
     if (isPlaying && videoRef.current) {
       videoRef.current.pause();
       if (audioRef.current && activeAudioTrack.url) audioRef.current.pause();
@@ -1691,11 +1840,13 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   };
 
   const handleTimelineTouchEnd = () => {
+    isScrubbingRef.current = false;
     setIsScrubbing(false);
     setIsPreciseSeeking(false);
     setIsHoveringTimeline(false);
 
     if (wasPlayingBeforeScrubRef.current && videoRef.current) {
+      userPausedRef.current = false;
       videoRef.current.play().catch(err => console.log('Playback error:', err));
       if (audioRef.current && activeAudioTrack.url) {
         audioRef.current.play().catch(err => console.log('Audio error:', err));
@@ -2288,6 +2439,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
   const handleReplay = () => {
     if (!videoRef.current) return;
+    userPausedRef.current = false;
+    backgroundAudioOnlyRef.current = false;
+    browserPausedVideoInBackgroundRef.current = false;
     videoRef.current.currentTime = 0;
     setCurrentTimeState(0);
     setIsCompleted(false);
@@ -2304,6 +2458,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   };
 
   const handleVideoEnded = () => {
+    backgroundAudioOnlyRef.current = false;
+    browserPausedVideoInBackgroundRef.current = false;
     setIsPlaying(false);
     if (audioRef.current) {
       audioRef.current.pause();
@@ -2468,6 +2624,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               autoPausedWhileAwayRef.current = true;
               return;
             }
+            userPausedRef.current = false;
+            backgroundAudioOnlyRef.current = false;
+            browserPausedVideoInBackgroundRef.current = false;
             wasFocusedRef.current = document.hasFocus();
             autoPausedWhileAwayRef.current = false;
             setIsPlaying(true);
@@ -2475,23 +2634,51 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               videoRef.current.muted = true;
               const rawT = Math.max(0, videoRef.current.currentTime + audioSyncOffsetRef.current);
               const snappedT = snapAudioTimeToBuffered(audioRef.current, rawT);
-              try { audioRef.current.currentTime = snappedT; } catch { /* ignore */ }
-              audioRef.current.play().catch(() => {});
+              if (audioRef.current.paused || Math.abs(audioRef.current.currentTime - snappedT) > 0.35) {
+                try { audioRef.current.currentTime = snappedT; } catch { /* ignore */ }
+              }
+              if (audioRef.current.paused) {
+                audioRef.current.play().catch(() => {});
+              }
             }
           }}
           onPause={() => {
+            const v = videoRef.current;
+            const a = audioRef.current;
+            const isTabHidden = document.hidden || document.visibilityState === 'hidden';
+            if (!autoPauseOnBlurRef.current && isTabHidden && !userPausedRef.current && !isScrubbingRef.current && v && !v.ended) {
+              const hasBridgedAudio = Boolean(activeAudioUrlRef.current && a && a.dataset.boundSrc && !a.ended);
+              if (hasBridgedAudio && a) {
+                // Chromium pauses muted / video-only <video> elements in hidden tabs;
+                // keep the audible bridged <audio> playing continuously in the background.
+                backgroundAudioOnlyRef.current = true;
+                setIsPlaying(true);
+                if (a.paused) {
+                  a.play().catch(() => {});
+                }
+                return;
+              }
+              // Muted or video-only <video> paused by browser while hidden; auto-resume on tab return.
+              browserPausedVideoInBackgroundRef.current = true;
+            }
             setIsPlaying(false);
-            if (audioRef.current && !audioRef.current.paused) {
-              audioRef.current.pause();
+            if (a && !a.paused) {
+              a.pause();
             }
           }}
           onSeeked={() => {
             if (videoRef.current) {
               streamingAudioBridgeRef.current?.notifyTime(videoRef.current.currentTime);
+              if (suppressNextAudioResyncRef.current) {
+                suppressNextAudioResyncRef.current = false;
+                return;
+              }
               if (audioRef.current && activeAudioTrack.url) {
                 const rawT = Math.max(0, videoRef.current.currentTime + audioSyncOffsetRef.current);
                 const snappedT = snapAudioTimeToBuffered(audioRef.current, rawT);
-                try { audioRef.current.currentTime = snappedT; } catch { /* ignore */ }
+                if (audioRef.current.paused || Math.abs(audioRef.current.currentTime - snappedT) > 0.35) {
+                  try { audioRef.current.currentTime = snappedT; } catch { /* ignore */ }
+                }
               }
             }
           }}
@@ -2661,10 +2848,33 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         onPlay={() => {
           const isAway = document.hidden || document.visibilityState === 'hidden' || !document.hasFocus();
           if (
-            (videoRef.current && videoRef.current.paused) ||
+            (videoRef.current && videoRef.current.paused && !backgroundAudioOnlyRef.current) ||
             (autoPauseOnBlurRef.current && !isInPiPRef.current && !isSecondScreenOpenRef.current && isAway)
           ) {
             audioRef.current?.pause();
+          }
+        }}
+        onPause={() => {
+          if (backgroundAudioOnlyRef.current && audioRef.current && !audioRef.current.ended) {
+            backgroundAudioOnlyRef.current = false;
+            userPausedRef.current = true;
+            setIsPlaying(false);
+          }
+        }}
+        onTimeUpdate={() => {
+          if (!backgroundAudioOnlyRef.current || !audioRef.current || audioRef.current.paused) return;
+          const mediaTime = Math.max(0, audioRef.current.currentTime - audioSyncOffsetRef.current);
+          setCurrentTimeState(mediaTime);
+          onTimeUpdate(mediaTime);
+          streamingAudioBridgeRef.current?.notifyTime(mediaTime);
+          if (Math.floor(mediaTime) % 3 === 0) {
+            localStorage.setItem(resumeKey, mediaTime.toString());
+          }
+        }}
+        onEnded={() => {
+          if (backgroundAudioOnlyRef.current) {
+            backgroundAudioOnlyRef.current = false;
+            handleVideoEnded();
           }
         }}
         style={{ display: 'none' }}

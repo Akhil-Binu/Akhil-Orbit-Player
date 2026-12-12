@@ -1,4 +1,4 @@
-import React, { useState, useEffect, Suspense, lazy } from 'react';
+import React, { useState, useEffect, useRef, Suspense, lazy } from 'react';
 import { 
   FolderOpen, UploadCloud, GraduationCap, ChevronLeft, 
   ChevronRight, CheckCircle2, Bookmark, FileText, Sparkles, BookOpen,
@@ -135,11 +135,26 @@ export default function App() {
   const [isLoading, setIsLoading] = useState(false);
   const [cryptoProgress, setCryptoProgress] = useState<{ active: boolean; percent: number; status: string } | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
-    setTimeout(() => setToastMessage(null), 4000);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToastMessage(null);
+      toastTimerRef.current = null;
+    }, 4000);
   };
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
   const [dragOver, setDragOver] = useState(false);
   const [isAudioPlaying, setIsAudioPlaying] = useState(false);
   const [currentSubtitles, setCurrentSubtitles] = useState<{ label: string; srclang: string; url: string }[]>([]);
@@ -2344,15 +2359,13 @@ export default function App() {
                   className="app-topbar-btn"
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => {
-                    setAutoPauseOnBlur(prev => {
-                      const next = !prev;
-                      showToast(
-                        next
-                          ? 'Auto-Pause ON — video will pause on tab/window switch'
-                          : 'Auto-Pause OFF — video will keep playing in background'
-                      );
-                      return next;
-                    });
+                    const next = !autoPauseOnBlur;
+                    setAutoPauseOnBlur(next);
+                    showToast(
+                      next
+                        ? 'Auto-Pause ON — video will pause on tab/window switch'
+                        : 'Auto-Pause OFF — video will keep playing in background'
+                    );
                   }}
                   aria-pressed={autoPauseOnBlur}
                   title={
