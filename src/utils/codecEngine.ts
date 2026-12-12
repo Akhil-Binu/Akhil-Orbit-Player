@@ -14,6 +14,7 @@
 
 import { FFmpeg, FFFSType } from '@ffmpeg/ffmpeg';
 import { toBlobURL } from '@ffmpeg/util';
+import { convertSubtitleToVtt, decodeSubtitleBuffer } from './mediaMetadata';
 
 export interface CodecJobProgress {
   stage: 'loading-core' | 'mounting' | 'processing' | 'finalizing';
@@ -367,13 +368,13 @@ export async function extractUniversalAudioTrack(
 
 /**
  * Extracts an embedded text-based subtitle stream (SRT, ASS, SSA, mov_text, WebVTT)
- * from MKV/MP4/TS containers directly into a WebVTT Blob URL.
+ * from MKV/MP4/TS containers directly into a normalized WebVTT Blob URL + text payload.
  */
 export async function extractUniversalSubtitleTrack(
   file: File,
   subtitleStreamIndex: number,
   onProgress?: (p: CodecJobProgress) => void
-): Promise<string> {
+): Promise<{ url: string; vttText: string }> {
   if (isBusy) {
     cancelActiveCodecJob();
   }
@@ -381,40 +382,103 @@ export async function extractUniversalSubtitleTrack(
   const currentJobId = ++jobCounter;
 
   let cleanupInput: (() => Promise<void>) | null = null;
-  const outputPath = `/sub_out_${currentJobId}.vtt`;
+  const vttOutputPath = `/sub_out_${currentJobId}.vtt`;
+  const srtOutputPath = `/sub_out_${currentJobId}.srt`;
   let ffmpeg: FFmpeg | null = null;
+
+  const progressHandler = ({ progress }: { progress: number; time: number }) => {
+    const pct = Math.max(5, Math.min(98, Math.round((progress || 0) * 100)));
+    onProgress?.({
+      stage: 'processing',
+      progress: pct,
+      message: `Extracting subtitle track #${subtitleStreamIndex + 1} (${pct}%)...`,
+      detail: 'Demuxing embedded text stream locally',
+    });
+  };
+
+  const decodeFileData = (data: Uint8Array | string): string => {
+    if (typeof data === 'string') return data;
+    const copy = new Uint8Array(data.byteLength);
+    copy.set(data);
+    return decodeSubtitleBuffer(copy.buffer);
+  };
 
   try {
     ffmpeg = await ensureFFmpegLoaded(onProgress);
     onProgress?.({
       stage: 'mounting',
-      progress: 10,
-      message: 'Extracting embedded subtitle track...',
+      progress: 5,
+      message: `Mounting ${file.name} for subtitle extraction...`,
     });
 
     const mounted = await mountInputFile(ffmpeg, file, currentJobId);
     cleanupInput = mounted.cleanup;
 
-    const exitCode = await ffmpeg.exec([
+    ffmpeg.on('progress', progressHandler);
+
+    let normalizedVtt = '';
+
+    // 1. Primary path: Direct WebVTT transcode (skipping video/audio decoding)
+    const vttCode = await ffmpeg.exec([
       '-i', mounted.inputPath,
       '-map', `0:s:${subtitleStreamIndex}`,
+      '-vn', '-an', '-dn',
+      '-c:s', 'webvtt',
       '-f', 'webvtt',
-      outputPath,
+      vttOutputPath,
     ]);
 
-    if (exitCode !== 0) {
-      throw new Error(`Unable to extract subtitle track #${subtitleStreamIndex + 1} (may be bitmap PGS/VobSub).`);
+    if (vttCode === 0) {
+      try {
+        const data = await ffmpeg.readFile(vttOutputPath);
+        const rawVtt = decodeFileData(data);
+        if (rawVtt.includes('-->')) {
+          normalizedVtt = convertSubtitleToVtt(rawVtt, 'embedded.vtt');
+        }
+      } catch {
+        // fall through to SRT fallback
+      }
     }
 
-    const data = await ffmpeg.readFile(outputPath);
-    return fileDataToBlobUrl(data, 'text/vtt');
+    // 2. Fallback path: Extract as SubRip (.srt) and convert cleanly in JS
+    // (Handles mov_text / ASS / SSA edge cases where FFmpeg's webvtt muxer fails or outputs empty cues)
+    if (!normalizedVtt) {
+      const srtCode = await ffmpeg.exec([
+        '-i', mounted.inputPath,
+        '-map', `0:s:${subtitleStreamIndex}`,
+        '-vn', '-an', '-dn',
+        '-c:s', 'srt',
+        '-f', 'srt',
+        srtOutputPath,
+      ]);
+
+      if (srtCode !== 0) {
+        throw new Error(`Unable to extract subtitle track #${subtitleStreamIndex + 1} (may be bitmap PGS/VobSub).`);
+      }
+
+      const data = await ffmpeg.readFile(srtOutputPath);
+      const rawSrt = decodeFileData(data);
+      normalizedVtt = convertSubtitleToVtt(rawSrt, 'embedded.srt');
+    }
+
+    if (!normalizedVtt.includes('-->')) {
+      throw new Error(`Subtitle track #${subtitleStreamIndex + 1} contained no text cues.`);
+    }
+
+    onProgress?.({
+      stage: 'finalizing',
+      progress: 100,
+      message: 'Subtitle track ready',
+    });
+
+    const blob = new Blob([normalizedVtt], { type: 'text/vtt;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    return { url, vttText: normalizedVtt };
   } finally {
     if (ffmpeg) {
-      try {
-        await ffmpeg.deleteFile(outputPath);
-      } catch {
-        // ignore
-      }
+      ffmpeg.off('progress', progressHandler);
+      try { await ffmpeg.deleteFile(vttOutputPath); } catch { /* ignore */ }
+      try { await ffmpeg.deleteFile(srtOutputPath); } catch { /* ignore */ }
     }
     if (cleanupInput) {
       await cleanupInput();

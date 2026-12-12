@@ -8,7 +8,7 @@ import {
 import { parseDirectory, parseFileList, buildCourseDataFromFolder, getFileObject } from './utils/fileSystem';
 import type { CourseData, CourseFile } from './utils/fileSystem';
 import type { VideoBookmark } from './components/BookmarksPanel';
-import { convertSubtitleToVtt } from './utils/mediaMetadata';
+import { convertSubtitleToVtt, decodeSubtitleFile, formatVttTimestamp, parseVttToCues } from './utils/mediaMetadata';
 import type { CodecJobProgress } from './utils/codecEngine';
 import {
   DEMO_STREAMS,
@@ -157,7 +157,8 @@ export default function App() {
   }, []);
   const [dragOver, setDragOver] = useState(false);
   const [isAudioPlaying, setIsAudioPlaying] = useState(false);
-  const [currentSubtitles, setCurrentSubtitles] = useState<{ label: string; srclang: string; url: string }[]>([]);
+  const [currentSubtitles, setCurrentSubtitles] = useState<{ label: string; srclang: string; url: string; vttText?: string }[]>([]);
+  const loadLessonRequestIdRef = useRef<number>(0);
   const [currentAudioTracks, setCurrentAudioTracks] = useState<{
     id: string;
     label: string;
@@ -253,20 +254,14 @@ export default function App() {
 
   // Helper to load selected lesson content
   const loadLesson = async (lesson: CourseFile) => {
+    const requestId = ++loadLessonRequestIdRef.current;
     setIsLoading(true);
     try {
       // Clear previous URL & subtitles & audio tracks & file objects immediately
-      if (currentContentUrl && currentContentUrl.startsWith('blob:')) {
-        URL.revokeObjectURL(currentContentUrl);
-      }
       if (currentContentUrl) {
         setCurrentContentUrl(null);
       }
-      currentSubtitles.forEach(track => URL.revokeObjectURL(track.url));
       setCurrentSubtitles([]);
-      currentAudioTracks.forEach(track => {
-        if (track.url) URL.revokeObjectURL(track.url);
-      });
       setCurrentAudioTracks([]);
       setCurrentTextContent('');
       setCurrentFileObject(null);
@@ -275,6 +270,7 @@ export default function App() {
 
       // Direct Network Stream Lesson (HLS .m3u8, MPEG-DASH .mpd, HTTP-FLV, HTTP-TS, IPTV channel, Direct URL)
       if (lesson.streamUrl) {
+        if (requestId !== loadLessonRequestIdRef.current) return;
         setCurrentFileObject(null);
         setCurrentContentUrl(lesson.streamUrl);
         setCurrentLesson(lesson);
@@ -282,6 +278,7 @@ export default function App() {
       }
 
       const fileObj = await getFileObject(lesson);
+      if (requestId !== loadLessonRequestIdRef.current) return;
 
       // Local .strm stream shortcut file (contains an HTTP/HTTPS stream URL)
       if (lesson.type === 'stream') {
@@ -344,71 +341,103 @@ export default function App() {
         }
 
         const url = URL.createObjectURL(fileObj);
+        if (requestId !== loadLessonRequestIdRef.current) {
+          URL.revokeObjectURL(url);
+          return;
+        }
         // Atomically bind fileObj, URL, and lesson together so VideoPlayer never mounts with fileObj=null!
         setCurrentFileObject(fileObj);
         setCurrentContentUrl(url);
         setCurrentLesson(lesson);
 
-        // Load subtitle tracks if video (supports .vtt, .srt, .ass, .ssa, .sbv, .lrc)
+        // Load subtitle tracks if video (supports .vtt, .srt, .ass, .ssa, .sbv, .sub, .lrc with auto encoding detection)
         if (lesson.type === 'video' && lesson.subtitles && lesson.subtitles.length > 0) {
-          const resolvedTracks = await Promise.all(
+          const settledTracks = await Promise.all(
             lesson.subtitles.map(async (track) => {
-              const trackFile = await getFileObject(track as any);
-              const rawText = await trackFile.text();
-              const vttText = convertSubtitleToVtt(rawText, trackFile.name);
-              const vttBlob = new Blob([vttText], { type: 'text/vtt' });
-              const trackUrl = URL.createObjectURL(vttBlob);
-              return {
-                label: track.label,
-                srclang: track.srclang,
-                url: trackUrl
-              };
+              try {
+                const trackFile = await getFileObject(track as any);
+                const rawText = await decodeSubtitleFile(trackFile);
+                const vttText = convertSubtitleToVtt(rawText, trackFile.name);
+                const vttBlob = new Blob([vttText], { type: 'text/vtt;charset=utf-8' });
+                const trackUrl = URL.createObjectURL(vttBlob);
+                return {
+                  label: track.label,
+                  srclang: track.srclang,
+                  url: trackUrl,
+                  vttText
+                };
+              } catch (subErr) {
+                console.warn(`Failed to load subtitle track "${track.label}":`, subErr);
+                return null;
+              }
             })
           );
+          const resolvedTracks = settledTracks.filter((t): t is NonNullable<typeof t> => t !== null);
+          if (requestId !== loadLessonRequestIdRef.current) {
+            resolvedTracks.forEach(t => URL.revokeObjectURL(t.url));
+            return;
+          }
           setCurrentSubtitles(resolvedTracks);
         }
 
         // Load companion audio files from course folder (VideoPlayer inspects embedded container streams directly)
         if (lesson.type === 'video' && lesson.audioTracks && lesson.audioTracks.length > 0) {
-          const companionTracks = await Promise.all(
+          const settledAudio = await Promise.all(
             lesson.audioTracks.map(async (track) => {
-              const trackFile = await getFileObject(track as any);
-              const trackUrl = URL.createObjectURL(trackFile);
-              return {
-                id: track.id,
-                label: track.label,
-                language: track.language,
-                url: trackUrl,
-                isExternal: true
-              };
+              try {
+                const trackFile = await getFileObject(track as any);
+                const trackUrl = URL.createObjectURL(trackFile);
+                return {
+                  id: track.id,
+                  label: track.label,
+                  language: track.language,
+                  url: trackUrl,
+                  isExternal: true
+                };
+              } catch (audioErr) {
+                console.warn(`Failed to load companion audio track "${track.label}":`, audioErr);
+                return null;
+              }
             })
           );
+          const companionTracks = settledAudio.filter((t): t is NonNullable<typeof t> => t !== null);
+          if (requestId !== loadLessonRequestIdRef.current) {
+            companionTracks.forEach(t => { if (t.url) URL.revokeObjectURL(t.url); });
+            return;
+          }
           setCurrentAudioTracks(companionTracks);
         }
         return;
       } else if (lesson.type === 'subtitle') {
-        const text = await fileObj.text();
+        const text = await decodeSubtitleFile(fileObj);
+        if (requestId !== loadLessonRequestIdRef.current) return;
         const htmlContent = convertVttToHtml(text, lesson.name);
-        const htmlBlob = new Blob([htmlContent], { type: 'text/html' });
+        const htmlBlob = new Blob([htmlContent], { type: 'text/html;charset=utf-8' });
         const url = URL.createObjectURL(htmlBlob);
         setCurrentContentUrl(url);
       } else if (lesson.type === 'url') {
         const text = await fileObj.text();
+        if (requestId !== loadLessonRequestIdRef.current) return;
         const targetUrl = parseUrlContent(text);
         setCurrentContentUrl(targetUrl);
       } else if (['markdown', 'text', 'code'].includes(lesson.type)) {
         const text = await fileObj.text();
+        if (requestId !== loadLessonRequestIdRef.current) return;
         setCurrentTextContent(text);
       }
 
+      if (requestId !== loadLessonRequestIdRef.current) return;
       // Atomically set active lesson and matching file object
       setCurrentFileObject(fileObj);
       setCurrentLesson(lesson);
     } catch (err) {
+      if (requestId !== loadLessonRequestIdRef.current) return;
       console.error('Error loading lesson file:', err);
       alert('Failed to load file from local storage. Please ensure access is allowed.');
     } finally {
-      setIsLoading(false);
+      if (requestId === loadLessonRequestIdRef.current) {
+        setIsLoading(false);
+      }
     }
   };
 
@@ -599,10 +628,13 @@ export default function App() {
   };
 
   const handleCloseCourse = () => {
+    loadLessonRequestIdRef.current++;
     if (currentContentUrl) {
-      URL.revokeObjectURL(currentContentUrl);
       setCurrentContentUrl(null);
     }
+    setCurrentSubtitles([]);
+    setCurrentAudioTracks([]);
+    setCurrentFileObject(null);
     setCourseData(null);
     setCurrentLesson(null);
     setCurrentTextContent('');
@@ -2572,49 +2604,6 @@ export default function App() {
   );
 }
 
-interface VttCue {
-  start: string;
-  end: string;
-  text: string;
-}
-
-function parseVttCues(vttText: string): VttCue[] {
-  const lines = vttText.split(/\r?\n/);
-  const cues: VttCue[] = [];
-  let currentCue: Partial<VttCue> = {};
-  let textLines: string[] = [];
-
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i].trim();
-    if (!line) {
-      if (currentCue.start && textLines.length > 0) {
-        currentCue.text = textLines.join(' ');
-        cues.push(currentCue as VttCue);
-        currentCue = {};
-        textLines = [];
-      }
-      continue;
-    }
-
-    if (line.includes('-->')) {
-      const parts = line.split('-->');
-      currentCue.start = parts[0].trim();
-      currentCue.end = parts[1].trim();
-    } else if (line !== 'WEBVTT' && !line.match(/^\d+$/)) {
-      if (currentCue.start) {
-        textLines.push(line);
-      }
-    }
-  }
-
-  if (currentCue.start && textLines.length > 0) {
-    currentCue.text = textLines.join(' ');
-    cues.push(currentCue as VttCue);
-  }
-
-  return cues;
-}
-
 function escapeHtml(text: string): string {
   return text
     .replace(/&/g, '&amp;')
@@ -2633,8 +2622,9 @@ function isSafeHttpUrl(rawUrl: string): boolean {
   }
 }
 
-function convertVttToHtml(vttText: string, fileName: string): string {
-  const cues = parseVttCues(vttText);
+function convertVttToHtml(rawSubtitleText: string, fileName: string): string {
+  const vttText = convertSubtitleToVtt(rawSubtitleText, fileName);
+  const cues = parseVttToCues(vttText);
   const safeFileName = escapeHtml(fileName);
   return `
 <!DOCTYPE html>
@@ -2679,13 +2669,18 @@ function convertVttToHtml(vttText: string, fileName: string): string {
     .text {
       margin: 0;
       font-size: 0.92rem;
+      white-space: pre-wrap;
     }
   </style>
 </head>
 <body>
   <h1>Transcript: ${safeFileName}</h1>
-  ${cues.length === 0 ? '<p style="color: #71717a; font-style: italic;">No speech cues detected in VTT file.</p>' : ''}
-  ${cues.map(cue => '<div class="cue"><span class="timestamp">' + escapeHtml(cue.start.split('.')[0]) + '</span><p class="text">' + escapeHtml(cue.text) + '</p></div>').join('')}
+  ${cues.length === 0 ? '<p style="color: #71717a; font-style: italic;">No speech cues detected in subtitle file.</p>' : ''}
+  ${cues.map(cue => {
+    const cleanText = cue.text.replace(/<\/?(?:i|b|u)>/gi, '');
+    const ts = formatVttTimestamp(cue.startTime).split('.')[0];
+    return '<div class="cue"><span class="timestamp">' + escapeHtml(ts) + '</span><p class="text">' + escapeHtml(cleanText) + '</p></div>';
+  }).join('')}
 </body>
 </html>
   `.trim();

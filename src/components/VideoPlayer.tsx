@@ -12,16 +12,28 @@ import { detectStreamProtocol } from '../utils/streamUtils';
 import {
   promptWirelessCast,
   toggleVideoPiP,
-  openSecondScreenCastWindow
+  openSecondScreenCastWindow,
+  updateSecondScreenSubtitle
 } from '../utils/screencast';
 import {
   extractMp4AudioTrack,
+  extractMp4SubtitleTrack,
   inspectMediaContainer,
   convertSubtitleToVtt,
+  decodeSubtitleFile,
+  parseVttToCues,
+  resolveLanguageName,
   type MediaContainerInfo,
   type DetectedSubtitleTrack,
-  type PlaybackEngineType
+  type PlaybackEngineType,
+  type ParsedSubtitleCue
 } from '../utils/mediaMetadata';
+import { deriveSubtitleMetadata } from '../utils/fileSystem';
+import {
+  StreamingMkvSubtitleExtractor,
+  cuesToWebVtt,
+  type StreamingSubtitleProgress
+} from '../utils/embeddedSubtitles';
 import {
   extractUniversalAudioTrack,
   extractUniversalSubtitleTrack,
@@ -35,10 +47,57 @@ import {
 } from '../utils/codecEngine';
 
 export interface SubtitleTrackUrl {
+  id?: string;
   label: string;
   srclang: string;
   url: string;
+  vttText?: string;
   isCustom?: boolean;
+  sourceType?: 'companion' | 'custom' | 'embedded' | 'embedded-extracted' | 'hls' | 'dash' | 'native';
+  streamTrackIndex?: number;
+  embeddedId?: string;
+  embeddedTrack?: DetectedSubtitleTrack;
+}
+
+type SubtitleFontSize = 'sm' | 'md' | 'lg' | 'xl';
+
+/**
+ * Safely renders subtitle cue text with basic inline formatting (<i>, <b>, <u>) and line breaks
+ * without using dangerouslySetInnerHTML.
+ */
+function renderFormattedSubtitleText(raw: string): React.ReactNode {
+  const tokenRe = /(<\/?(?:i|b|u)>|\n)/gi;
+  const parts = raw.split(tokenRe);
+  const stack: Array<'i' | 'b' | 'u'> = [];
+  const nodes: React.ReactNode[] = [];
+
+  parts.forEach((part, idx) => {
+    if (!part) return;
+    if (part === '\n') {
+      nodes.push(<br key={`br_${idx}`} />);
+      return;
+    }
+    const lower = part.toLowerCase();
+    if (lower === '<i>' || lower === '<b>' || lower === '<u>') {
+      const tag = lower.charAt(1) as 'i' | 'b' | 'u';
+      if (!stack.includes(tag)) stack.push(tag);
+      return;
+    }
+    if (lower === '</i>' || lower === '</b>' || lower === '</u>') {
+      const tag = lower.charAt(2) as 'i' | 'b' | 'u';
+      const pos = stack.lastIndexOf(tag);
+      if (pos !== -1) stack.splice(pos, 1);
+      return;
+    }
+
+    let node: React.ReactNode = part;
+    if (stack.includes('u')) node = <u>{node}</u>;
+    if (stack.includes('i')) node = <em>{node}</em>;
+    if (stack.includes('b')) node = <strong>{node}</strong>;
+    nodes.push(<React.Fragment key={`t_${idx}`}>{node}</React.Fragment>);
+  });
+
+  return nodes;
 }
 
 export interface AudioTrackOption {
@@ -162,11 +221,48 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showControls, setShowControls] = useState(true);
   const [showSpeedMenu, setShowSpeedMenu] = useState(false);
-  const [isSubtitlesOn, setIsSubtitlesOn] = useState(false);
+  const [isSubtitlesOn, setIsSubtitlesOn] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('orbit_captions_enabled') === 'true';
+    } catch {
+      return false;
+    }
+  });
   const [selectedSubtitleIndex, setSelectedSubtitleIndex] = useState(0);
   const [customSubtitles, setCustomSubtitles] = useState<SubtitleTrackUrl[]>([]);
+  const [streamSubtitleTracks, setStreamSubtitleTracks] = useState<SubtitleTrackUrl[]>([]);
   const [showSubtitleMenu, setShowSubtitleMenu] = useState(false);
+  const [subtitleFontSize, setSubtitleFontSize] = useState<SubtitleFontSize>(() => {
+    try {
+      const saved = localStorage.getItem('orbit_subtitle_size');
+      if (saved === 'sm' || saved === 'md' || saved === 'lg' || saved === 'xl') return saved;
+    } catch {
+      // ignore
+    }
+    return 'md';
+  });
+  const [subtitleSyncOffset, setSubtitleSyncOffset] = useState(0);
+  const [activeSubtitleLines, setActiveSubtitleLines] = useState<string[]>([]);
+  const [subtitleExtractProgress, setSubtitleExtractProgress] = useState<CodecJobProgress | null>(null);
+  const [streamingSubProgress, setStreamingSubProgress] = useState<StreamingSubtitleProgress | null>(null);
+  const [embeddedVttUrls, setEmbeddedVttUrls] = useState<Record<string, string>>({});
+  const [subtitleCuesVersion, setSubtitleCuesVersion] = useState(0);
   const subtitleFileInputRef = useRef<HTMLInputElement>(null);
+  const customSubtitleBlobUrlsRef = useRef<Set<string>>(new Set());
+  const parsedCuesCacheRef = useRef<Map<string, ParsedSubtitleCue[]>>(new Map());
+  const activeParsedCuesRef = useRef<ParsedSubtitleCue[]>([]);
+  const lastRenderedCueTextsRef = useRef<string[]>([]);
+  const mkvSubExtractorRef = useRef<StreamingMkvSubtitleExtractor | null>(null);
+  const mkvCuesByTrackRef = useRef<Map<number, ParsedSubtitleCue[]>>(new Map());
+  const mkvExtractionCompleteRef = useRef<boolean>(false);
+  const activeEmbeddedTrackIdRef = useRef<number | null>(null);
+  const ffmpegSubFallbackAttemptedRef = useRef<Set<string>>(new Set());
+  const subtitleSyncOffsetRef = useRef(0);
+  const isSubtitlesOnRef = useRef(isSubtitlesOn);
+  const readActiveStreamCuesRef = useRef<() => void>(() => {});
+  const trackElementsRef = useRef<Map<string, HTMLTrackElement>>(new Map());
+  const toggleSubtitlesRef = useRef<() => void>(() => {});
+  const resumeNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [resumeNotice, setResumeNotice] = useState('');
   const [isCompleted, setIsCompleted] = useState(false);
   const [countdown, setCountdown] = useState(8);
@@ -247,13 +343,73 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   useEffect(() => { isInPiPRef.current = isInPiP; }, [isInPiP]);
   useEffect(() => { isSecondScreenOpenRef.current = isSecondScreenOpen; }, [isSecondScreenOpen]);
   useEffect(() => { isScrubbingRef.current = isScrubbing; }, [isScrubbing]);
+  useEffect(() => { subtitleSyncOffsetRef.current = subtitleSyncOffset; }, [subtitleSyncOffset]);
+  useEffect(() => { isSubtitlesOnRef.current = isSubtitlesOn; }, [isSubtitlesOn]);
+
+  const showTimedNotice = useCallback((msg: string, durationMs: number = 2800) => {
+    setResumeNotice(msg);
+    if (resumeNoticeTimerRef.current) {
+      clearTimeout(resumeNoticeTimerRef.current);
+      resumeNoticeTimerRef.current = null;
+    }
+    if (msg && durationMs > 0) {
+      resumeNoticeTimerRef.current = setTimeout(() => {
+        setResumeNotice('');
+        resumeNoticeTimerRef.current = null;
+      }, durationMs);
+    }
+  }, []);
 
   const effectiveVideoSrc = transcodedVideoUrl || videoSrc;
 
-  // Assemble complete subtitles list (prop tracks + custom/extracted tracks)
+  const destroyMkvSubExtractor = useCallback(() => {
+    if (mkvSubExtractorRef.current) {
+      try {
+        mkvSubExtractorRef.current.destroy();
+      } catch {
+        // ignore
+      }
+      mkvSubExtractorRef.current = null;
+    }
+    mkvCuesByTrackRef.current.clear();
+    mkvExtractionCompleteRef.current = false;
+    activeEmbeddedTrackIdRef.current = null;
+    ffmpegSubFallbackAttemptedRef.current.clear();
+    setStreamingSubProgress(null);
+  }, []);
+
+  // Assemble complete subtitles list (companion folder tracks + HLS/DASH/native stream tracks + embedded container text tracks + custom tracks)
   const allSubtitles: SubtitleTrackUrl[] = useMemo(() => {
-    return [...(subtitles || []), ...customSubtitles];
-  }, [subtitles, customSubtitles]);
+    const propTracks: SubtitleTrackUrl[] = (subtitles || []).map((t, idx) => ({
+      ...t,
+      id: t.id || `companion_${idx}_${t.url}`,
+      sourceType: t.sourceType || 'companion'
+    }));
+    const embeddedTextTracks: SubtitleTrackUrl[] = embeddedSubtitles
+      .filter(sub => sub.textBased)
+      .map(sub => ({
+        id: sub.id,
+        label: sub.label,
+        srclang: sub.languageCode || 'und',
+        url: '',
+        sourceType: 'embedded' as const,
+        embeddedId: sub.id,
+        embeddedTrack: sub
+      }));
+    return [...propTracks, ...streamSubtitleTracks, ...embeddedTextTracks, ...customSubtitles];
+  }, [subtitles, streamSubtitleTracks, embeddedSubtitles, customSubtitles]);
+
+  const bitmapEmbeddedSubtitles = useMemo(
+    () => embeddedSubtitles.filter(sub => !sub.textBased),
+    [embeddedSubtitles]
+  );
+
+  const safeSubtitleIndex = allSubtitles.length > 0
+    ? Math.min(Math.max(0, selectedSubtitleIndex), allSubtitles.length - 1)
+    : -1;
+  const activeSubtitleTrack: SubtitleTrackUrl | null =
+    isSubtitlesOn && safeSubtitleIndex >= 0 ? allSubtitles[safeSubtitleIndex] : null;
+  const isSubtitlesActive = Boolean(activeSubtitleTrack);
 
   const resumeKey = `resume_${courseId}_${lessonPath}`;
 
@@ -503,6 +659,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     hasAttemptedFallbackRef.current = false;
     destroyMpegtsPlayer();
     destroyStreamingAudioBridge();
+    destroyMkvSubExtractor();
     cancelActiveCodecJob();
 
     setMediaInfo(null);
@@ -523,6 +680,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     setIsLiveStream(false);
     setBufferedPercent(0);
     setStreamAudioTracks([]);
+    setStreamSubtitleTracks([]);
+    setActiveSubtitleLines([]);
+    lastRenderedCueTextsRef.current = [];
 
     let isCancelled = false;
 
@@ -550,9 +710,30 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               lowLatencyMode: true,
               backBufferLength: 90
             });
+            hls.subtitleDisplay = false;
             hlsRef.current = hls;
             hls.loadSource(videoSrc);
             hls.attachMedia(videoEl);
+
+            const syncHlsSubtitles = (rawTracks: Array<{ name?: string; lang?: string; id?: number }>) => {
+              if (isCancelled || sessionId !== activeLessonSessionRef.current) return;
+              const mapped: SubtitleTrackUrl[] = (rawTracks || []).map((t, idx) => {
+                const langCode = t.lang || 'und';
+                const resolved = langCode !== 'und' ? resolveLanguageName(langCode) : '';
+                const label = t.name
+                  ? (resolved && !t.name.toLowerCase().includes(resolved.toLowerCase()) ? `${t.name} (${resolved})` : t.name)
+                  : (resolved || `Subtitle ${idx + 1}`);
+                return {
+                  id: `hls_sub_${idx}_${langCode}`,
+                  label,
+                  srclang: langCode,
+                  url: '',
+                  sourceType: 'hls',
+                  streamTrackIndex: idx
+                };
+              });
+              setStreamSubtitleTracks(mapped);
+            };
 
             hls.on(HlsLib.Events.MANIFEST_PARSED, (_evt, data) => {
               if (isCancelled || sessionId !== activeLessonSessionRef.current) return;
@@ -569,6 +750,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               // Deduplicate and sort descending by resolution/bitrate
               levels.sort((a, b) => (b.height || 0) - (a.height || 0) || (b.bitrate || 0) - (a.bitrate || 0));
               setQualityLevels(levels);
+              if (hls.subtitleTracks && hls.subtitleTracks.length > 0) {
+                syncHlsSubtitles(hls.subtitleTracks);
+              }
               videoEl.play().then(() => setIsPlaying(true)).catch(() => {});
             });
 
@@ -597,6 +781,24 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 isInternal: true
               }));
               setStreamAudioTracks(tracks);
+            });
+
+            hls.on(HlsLib.Events.SUBTITLE_TRACKS_UPDATED, (_evt, data) => {
+              syncHlsSubtitles(data.subtitleTracks || hls.subtitleTracks || []);
+              if (!isSubtitlesOnRef.current) {
+                hls.subtitleDisplay = false;
+                hls.subtitleTrack = -1;
+              }
+            });
+
+            hls.on(HlsLib.Events.SUBTITLE_FRAG_PROCESSED, () => {
+              if (isCancelled || sessionId !== activeLessonSessionRef.current) return;
+              readActiveStreamCuesRef.current();
+            });
+
+            hls.on(HlsLib.Events.SUBTITLE_TRACK_LOADED, () => {
+              if (isCancelled || sessionId !== activeLessonSessionRef.current) return;
+              readActiveStreamCuesRef.current();
             });
 
             hls.on(HlsLib.Events.ERROR, (_evt, data) => {
@@ -633,6 +835,33 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             dashPlayerRef.current = player;
             player.initialize(videoEl, videoSrc, true);
 
+            const syncDashSubtitles = () => {
+              if (isCancelled || sessionId !== activeLessonSessionRef.current) return;
+              const dashTexts = player.getTracksFor('text') || [];
+              const mappedSubs: SubtitleTrackUrl[] = dashTexts.map((t: any, idx: number) => {
+                const langCode = t.lang || 'und';
+                const labelText = t.labels?.[0]?.text;
+                const resolved = langCode !== 'und' ? resolveLanguageName(langCode) : '';
+                return {
+                  id: `dash_sub_${idx}_${langCode}`,
+                  label: labelText || resolved || `Subtitle ${idx + 1}`,
+                  srclang: langCode,
+                  url: '',
+                  sourceType: 'dash',
+                  streamTrackIndex: idx
+                };
+              });
+              setStreamSubtitleTracks(mappedSubs);
+              if (!isSubtitlesOnRef.current) {
+                try {
+                  player.enableText(false);
+                  player.setTextTrack(-1);
+                } catch {
+                  // ignore
+                }
+              }
+            };
+
             player.on(dashLib.MediaPlayer.events.STREAM_INITIALIZED, () => {
               if (isCancelled || sessionId !== activeLessonSessionRef.current) return;
               setIsLiveStream(Boolean(player.isDynamic()));
@@ -659,7 +888,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 isInternal: true
               }));
               setStreamAudioTracks(mappedAudio);
+              syncDashSubtitles();
             });
+
+            if (dashLib.MediaPlayer.events.TEXT_TRACKS_ADDED) {
+              player.on(dashLib.MediaPlayer.events.TEXT_TRACKS_ADDED, () => {
+                syncDashSubtitles();
+              });
+            }
 
             player.on(dashLib.MediaPlayer.events.QUALITY_CHANGE_RENDERED, (e: any) => {
               if (isCancelled || sessionId !== activeLessonSessionRef.current) return;
@@ -737,6 +973,26 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
         setMediaInfo(info);
         setEmbeddedSubtitles(info.subtitleTracks);
+
+        // If no companion subtitles exist and container has embedded text subtitles, pick the best default track
+        // (preferring non-forced Default English -> non-forced Default -> non-forced English -> first non-forced -> 0)
+        const textSubs = info.subtitleTracks.filter(s => s.textBased);
+        if ((subtitles?.length || 0) === 0 && textSubs.length > 0) {
+          const isEnglish = (s: DetectedSubtitleTrack) =>
+            (s.languageCode || '').toLowerCase().startsWith('en') ||
+            (s.language || '').toLowerCase() === 'english';
+          const bestIdx =
+            textSubs.findIndex(s => !s.isForced && s.isDefault && isEnglish(s)) !== -1
+              ? textSubs.findIndex(s => !s.isForced && s.isDefault && isEnglish(s))
+              : textSubs.findIndex(s => !s.isForced && s.isDefault) !== -1
+                ? textSubs.findIndex(s => !s.isForced && s.isDefault)
+                : textSubs.findIndex(s => !s.isForced && isEnglish(s)) !== -1
+                  ? textSubs.findIndex(s => !s.isForced && isEnglish(s))
+                  : textSubs.findIndex(s => !s.isForced) !== -1
+                    ? textSubs.findIndex(s => !s.isForced)
+                    : 0;
+          setSelectedSubtitleIndex(bestIdx);
+        }
 
         if (info.audioTracks.length > 0) {
           const mapped: AudioTrackOption[] = info.audioTracks.map((et, idx) => ({
@@ -946,11 +1202,19 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     setShowSpeedMenu(false);
     setShowAudioMenu(false);
     setShowSubtitleMenu(false);
-    customSubtitles.forEach(track => {
-      if (track.isCustom && track.url) URL.revokeObjectURL(track.url);
-    });
+    destroyMkvSubExtractor();
+    customSubtitleBlobUrlsRef.current.forEach(url => URL.revokeObjectURL(url));
+    customSubtitleBlobUrlsRef.current.clear();
+    parsedCuesCacheRef.current.clear();
+    activeParsedCuesRef.current = [];
+    lastRenderedCueTextsRef.current = [];
     setCustomSubtitles([]);
+    setStreamSubtitleTracks([]);
+    setEmbeddedVttUrls({});
     setSelectedSubtitleIndex(0);
+    setSubtitleSyncOffset(0);
+    setActiveSubtitleLines([]);
+    setSubtitleExtractProgress(null);
     setSelectedAudioTrackId('default');
     setAudioSyncOffset(0);
     setInternalAudioTracks([]);
@@ -999,14 +1263,20 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     };
   }, [customAudioTracks]);
 
-  // Clean up custom subtitle blob URLs
+  // Clean up custom subtitle blob URLs, MKV subtitle demuxer, and notice timer on unmount ONLY
+  // (Never revoke while adding additional custom/extracted subtitle tracks!)
   useEffect(() => {
+    const blobUrls = customSubtitleBlobUrlsRef.current;
     return () => {
-      customSubtitles.forEach(track => {
-        if (track.isCustom && track.url) URL.revokeObjectURL(track.url);
-      });
+      destroyMkvSubExtractor();
+      blobUrls.forEach(url => URL.revokeObjectURL(url));
+      blobUrls.clear();
+      if (resumeNoticeTimerRef.current) {
+        clearTimeout(resumeNoticeTimerRef.current);
+        resumeNoticeTimerRef.current = null;
+      }
     };
-  }, [customSubtitles]);
+  }, [destroyMkvSubExtractor]);
 
   // Close menus on outside click
   useEffect(() => {
@@ -1073,7 +1343,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           break;
         case 'KeyC':
           e.preventDefault();
-          toggleSubtitles();
+          toggleSubtitlesRef.current();
           break;
         case 'KeyA':
           e.preventDefault();
@@ -2183,58 +2453,646 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     return () => document.removeEventListener('fullscreenchange', handleFsChange);
   }, []);
 
-  const applySubtitleMode = useCallback((on: boolean, targetIdx: number) => {
-    if (!videoRef.current) return;
-    const tracks = videoRef.current.textTracks;
-    for (let i = 0; i < tracks.length; i++) {
-      if (on && i === targetIdx) {
-        tracks[i].mode = 'showing';
-      } else {
-        tracks[i].mode = 'disabled';
-      }
+  const persistCaptionsPref = useCallback((enabled: boolean) => {
+    try {
+      localStorage.setItem('orbit_captions_enabled', String(enabled));
+    } catch {
+      // ignore
     }
   }, []);
 
-  const toggleSubtitles = () => {
-    setShowSubtitleMenu(false);
-    setShowAudioMenu(false);
-    setShowSpeedMenu(false);
+  const handleChangeSubtitleSize = useCallback((size: SubtitleFontSize) => {
+    setSubtitleFontSize(size);
+    try {
+      localStorage.setItem('orbit_subtitle_size', size);
+    } catch {
+      // ignore
+    }
+  }, []);
 
-    if (allSubtitles.length === 0) {
-      if (subtitleFileInputRef.current) {
-        subtitleFileInputRef.current.click();
+  const adjustSubtitleSync = useCallback((delta: number) => {
+    setSubtitleSyncOffset(prev => {
+      const next = Math.round((prev + delta) * 100) / 100;
+      subtitleSyncOffsetRef.current = next;
+      return next;
+    });
+  }, []);
+
+  const updateRenderedSubtitleLines = useCallback((nextLines: string[]) => {
+    const prev = lastRenderedCueTextsRef.current;
+    if (prev.length === nextLines.length && prev.every((v, idx) => v === nextLines[idx])) {
+      return;
+    }
+    lastRenderedCueTextsRef.current = nextLines;
+    setActiveSubtitleLines(nextLines);
+  }, []);
+
+  const evaluateParsedCuesAtTime = useCallback((videoTime: number) => {
+    const cues = activeParsedCuesRef.current;
+    if (!cues || cues.length === 0) {
+      updateRenderedSubtitleLines([]);
+      return;
+    }
+    // Positive delay means subtitles appear later -> look up cue at (videoTime - delay)
+    const lookupTime = videoTime - subtitleSyncOffsetRef.current;
+    const active: string[] = [];
+    for (let i = 0; i < cues.length; i++) {
+      const cue = cues[i];
+      if (cue.startTime > lookupTime) break;
+      if (lookupTime >= cue.startTime && lookupTime <= cue.endTime) {
+        active.push(cue.text);
       }
-      setResumeNotice('No subtitles available — select a .vtt or .srt file');
-      setTimeout(() => setResumeNotice(''), 3500);
+    }
+    updateRenderedSubtitleLines(active);
+  }, [updateRenderedSubtitleLines]);
+
+  const readActiveStreamCues = useCallback(() => {
+    const videoEl = videoRef.current;
+    if (!videoEl || !videoEl.textTracks) return;
+    const orbitTracks = new Set<TextTrack>();
+    trackElementsRef.current.forEach((el) => {
+      if (el?.track) orbitTracks.add(el.track);
+    });
+
+    const lines: string[] = [];
+    const textTracks = videoEl.textTracks;
+    for (let i = 0; i < textTracks.length; i++) {
+      const tt = textTracks[i];
+      if (orbitTracks.has(tt)) continue;
+      if (tt.mode === 'disabled') continue;
+      if (!isInPiPRef.current && tt.mode === 'showing') {
+        try {
+          tt.mode = 'hidden';
+        } catch {
+          // ignore
+        }
+      }
+      if (tt.activeCues && tt.activeCues.length > 0) {
+        for (let c = 0; c < tt.activeCues.length; c++) {
+          const cue = tt.activeCues[c] as any;
+          if (typeof cue?.text === 'string' && cue.text.trim()) {
+            lines.push(cue.text.trim());
+          }
+        }
+      }
+    }
+    updateRenderedSubtitleLines(lines);
+  }, [updateRenderedSubtitleLines]);
+
+  readActiveStreamCuesRef.current = readActiveStreamCues;
+
+  // Ref for selecting a newly added custom/extracted track cleanly once it lands in allSubtitles
+  const pendingSelectSubtitleIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    const pendingId = pendingSelectSubtitleIdRef.current;
+    if (!pendingId) return;
+    const idx = allSubtitles.findIndex(t => t.id === pendingId);
+    if (idx !== -1) {
+      pendingSelectSubtitleIdRef.current = null;
+      setSelectedSubtitleIndex(idx);
+      setIsSubtitlesOn(true);
+      persistCaptionsPref(true);
+    }
+  }, [allSubtitles, persistCaptionsPref]);
+
+  // Keep native HTML5 <track> elements synchronized (disabled in normal/fullscreen to avoid duplicate captions,
+  // enabled in Picture-in-Picture so floating PiP windows display native captions!)
+  const syncOrbitTrackElements = useCallback(() => {
+    const activeId = activeSubtitleTrack?.id;
+    trackElementsRef.current.forEach((el, trackKey) => {
+      if (!el?.track) return;
+      const shouldShowNative = Boolean(isInPiPRef.current && activeId && trackKey === activeId);
+      const desiredMode: TextTrackMode = shouldShowNative ? 'showing' : 'disabled';
+      if (el.track.mode !== desiredMode) {
+        try {
+          el.track.mode = desiredMode;
+        } catch {
+          // ignore
+        }
+      }
+    });
+  }, [activeSubtitleTrack?.id]);
+
+  // Helper: FFmpeg WASM fallback extractor (only used for non-MKV/MP4 containers or rare edge-case streams)
+  const extractEmbeddedViaFfmpeg = useCallback(async (sub: DetectedSubtitleTrack, sessionId: number) => {
+    if (!fileObj || isExtractingSubtitle) return;
+    if (ffmpegSubFallbackAttemptedRef.current.has(sub.id)) return;
+    ffmpegSubFallbackAttemptedRef.current.add(sub.id);
+
+    setIsExtractingSubtitle(true);
+    setSubtitleExtractProgress({
+      stage: 'loading-core',
+      progress: 5,
+      message: `Extracting subtitle: ${sub.label}...`
+    });
+    try {
+      const extracted = await extractUniversalSubtitleTrack(fileObj, sub.streamIndex, (prog) => {
+        if (sessionId !== activeLessonSessionRef.current) return;
+        setSubtitleExtractProgress(prog);
+      });
+      if (sessionId !== activeLessonSessionRef.current) {
+        URL.revokeObjectURL(extracted.url);
+        return;
+      }
+      const parsed = parseVttToCues(extracted.vttText);
+      customSubtitleBlobUrlsRef.current.add(extracted.url);
+      parsedCuesCacheRef.current.set(sub.id, parsed);
+      setEmbeddedVttUrls(prev => ({ ...prev, [sub.id]: extracted.url }));
+      if (activeEmbeddedTrackIdRef.current === sub.trackId) {
+        activeParsedCuesRef.current = parsed;
+        setSubtitleCuesVersion(v => v + 1);
+      }
+      showTimedNotice(`Captions Ready: ${sub.label}`, 2500);
+    } catch (err: any) {
+      if (sessionId !== activeLessonSessionRef.current) return;
+      console.warn('[VideoPlayer] FFmpeg embedded subtitle fallback failed:', err);
+      showTimedNotice(err?.message || `Could not extract ${sub.label}`, 3800);
+    } finally {
+      if (sessionId === activeLessonSessionRef.current) {
+        setIsExtractingSubtitle(false);
+        setSubtitleExtractProgress(null);
+      }
+    }
+  }, [fileObj, isExtractingSubtitle, showTimedNotice]);
+
+  // 1. Load & parse cues for URL/VTT tracks, instant streaming MKV/WebM/MP4 embedded tracks, or HLS/DASH/native streams
+  useEffect(() => {
+    let cancelled = false;
+    const track = activeSubtitleTrack;
+    activeEmbeddedTrackIdRef.current = track?.sourceType === 'embedded' ? (track.embeddedTrack?.trackId ?? null) : null;
+
+    if (!track) {
+      activeParsedCuesRef.current = [];
+      updateRenderedSubtitleLines([]);
+      if (hlsRef.current) {
+        try {
+          hlsRef.current.subtitleDisplay = false;
+          hlsRef.current.subtitleTrack = -1;
+        } catch {
+          // ignore
+        }
+      }
+      if (dashPlayerRef.current) {
+        try {
+          dashPlayerRef.current.enableText(false);
+          dashPlayerRef.current.setTextTrack(-1);
+        } catch {
+          // ignore
+        }
+      }
+      if (videoRef.current?.textTracks) {
+        const tracks = videoRef.current.textTracks;
+        for (let i = 0; i < tracks.length; i++) {
+          try {
+            tracks[i].mode = 'disabled';
+          } catch {
+            // ignore
+          }
+        }
+      }
+      syncOrbitTrackElements();
       return;
     }
 
-    const newOn = !isSubtitlesOn;
+    // Stream-managed tracks (HLS / MPEG-DASH / native browser container)
+    if (track.sourceType === 'hls' || track.sourceType === 'dash' || track.sourceType === 'native') {
+      activeParsedCuesRef.current = [];
+      syncOrbitTrackElements();
+
+      if (track.sourceType === 'hls' && hlsRef.current && typeof track.streamTrackIndex === 'number') {
+        try {
+          hlsRef.current.subtitleDisplay = isInPiP;
+          hlsRef.current.subtitleTrack = track.streamTrackIndex;
+        } catch (err) {
+          console.warn('[VideoPlayer] Failed switching HLS subtitle track:', err);
+        }
+      } else if (track.sourceType === 'dash' && dashPlayerRef.current && typeof track.streamTrackIndex === 'number') {
+        try {
+          dashPlayerRef.current.setTextTrack(track.streamTrackIndex);
+          dashPlayerRef.current.enableText(true);
+        } catch (err) {
+          console.warn('[VideoPlayer] Failed switching DASH subtitle track:', err);
+        }
+      } else if (track.sourceType === 'native' && videoRef.current?.textTracks && typeof track.streamTrackIndex === 'number') {
+        const orbitTracks = new Set<TextTrack>();
+        trackElementsRef.current.forEach((el) => {
+          if (el?.track) orbitTracks.add(el.track);
+        });
+        let nativeIdx = 0;
+        for (let i = 0; i < videoRef.current.textTracks.length; i++) {
+          const tt = videoRef.current.textTracks[i];
+          if (orbitTracks.has(tt)) continue;
+          try {
+            tt.mode = nativeIdx === track.streamTrackIndex ? (isInPiP ? 'showing' : 'hidden') : 'disabled';
+          } catch {
+            // ignore
+          }
+          nativeIdx++;
+        }
+      }
+
+      readActiveStreamCues();
+      return;
+    }
+
+    // Disable any active stream subtitle engine when using embedded/companion/custom tracks
+    if (hlsRef.current) {
+      try {
+        hlsRef.current.subtitleDisplay = false;
+        hlsRef.current.subtitleTrack = -1;
+      } catch {
+        // ignore
+      }
+    }
+    if (dashPlayerRef.current) {
+      try {
+        dashPlayerRef.current.enableText(false);
+        dashPlayerRef.current.setTextTrack(-1);
+      } catch {
+        // ignore
+      }
+    }
+    syncOrbitTrackElements();
+
+    // Instant Embedded Container Subtitles (MKV / WebM / MP4 / MOV — 100% pure-JS fast path with FFmpeg fallback)
+    if (track.sourceType === 'embedded' && track.embeddedTrack && fileObj) {
+      const sub = track.embeddedTrack;
+      const sessionId = activeLessonSessionRef.current;
+
+      // 0ms cache hit if already fully extracted!
+      const cachedEmbedded = parsedCuesCacheRef.current.get(sub.id);
+      if (cachedEmbedded) {
+        activeParsedCuesRef.current = cachedEmbedded;
+        setSubtitleCuesVersion(v => v + 1);
+        return;
+      }
+
+      const containerUpper = (mediaInfo?.container || '').toUpperCase();
+      const extLower = (mediaInfo?.extension || fileObj.name.split('.').pop() || '').toLowerCase();
+      const isMkvOrWebm = containerUpper.includes('MKV') || containerUpper.includes('MATROSKA') || containerUpper.includes('WEBM') || extLower === 'mkv' || extLower === 'webm';
+      const isMp4Family = containerUpper.includes('MP4') || containerUpper.includes('QUICKTIME') || containerUpper.includes('3GPP') || ['mp4', 'm4v', 'mov', 'qt', '3gp'].includes(extLower);
+
+      if (isMkvOrWebm) {
+        // Serve any already-demuxed cues for this track immediately (0ms language switching!)
+        const existingStreamed = mkvCuesByTrackRef.current.get(sub.trackId);
+        if (existingStreamed && existingStreamed.length > 0) {
+          activeParsedCuesRef.current = existingStreamed;
+          setSubtitleCuesVersion(v => v + 1);
+        } else {
+          activeParsedCuesRef.current = [];
+          updateRenderedSubtitleLines([]);
+        }
+
+        const currentPlayhead = videoRef.current?.currentTime || 0;
+
+        if (!mkvSubExtractorRef.current && !mkvExtractionCompleteRef.current) {
+          const extractor = new StreamingMkvSubtitleExtractor({
+            file: fileObj,
+            initialTimeSec: currentPlayhead,
+            onProgress: (prog) => {
+              if (sessionId !== activeLessonSessionRef.current) return;
+              if (prog.state === 'ready') {
+                setStreamingSubProgress(null);
+              } else if (prog.state === 'error') {
+                setStreamingSubProgress(null);
+              } else {
+                setStreamingSubProgress(prog);
+              }
+            },
+            onCuesUpdate: (cuesMap, isComplete) => {
+              if (sessionId !== activeLessonSessionRef.current) return;
+              mkvCuesByTrackRef.current = cuesMap;
+              if (isComplete) {
+                mkvExtractionCompleteRef.current = true;
+                setStreamingSubProgress(null);
+
+                // Cache complete cues & build WebVTT Blob URLs for PiP for every extracted embedded track
+                const newUrls: Record<string, string> = {};
+                cuesMap.forEach((trackCues, trackNum) => {
+                  const trackIdKey = `embedded_sub_${trackNum}`;
+                  parsedCuesCacheRef.current.set(trackIdKey, trackCues);
+                  if (trackCues.length > 0) {
+                    const vttBlob = new Blob([cuesToWebVtt(trackCues)], { type: 'text/vtt;charset=utf-8' });
+                    const vttUrl = URL.createObjectURL(vttBlob);
+                    customSubtitleBlobUrlsRef.current.add(vttUrl);
+                    newUrls[trackIdKey] = vttUrl;
+                  }
+                });
+                if (Object.keys(newUrls).length > 0) {
+                  setEmbeddedVttUrls(prev => ({ ...prev, ...newUrls }));
+                }
+              }
+
+              const activeTrackNum = activeEmbeddedTrackIdRef.current;
+              if (activeTrackNum !== null) {
+                const liveCues = cuesMap.get(activeTrackNum) || [];
+                activeParsedCuesRef.current = liveCues;
+                setSubtitleCuesVersion(v => v + 1);
+
+                // Automatic FFmpeg fallback ONLY if pure-JS complete scan found 0 cues for the active track
+                if (isComplete && liveCues.length === 0) {
+                  const activeMeta = embeddedSubtitles.find(e => e.trackId === activeTrackNum);
+                  if (activeMeta && activeMeta.textBased) {
+                    extractEmbeddedViaFfmpeg(activeMeta, sessionId);
+                  }
+                }
+              }
+            }
+          });
+          mkvSubExtractorRef.current = extractor;
+          extractor.start();
+        } else if (mkvSubExtractorRef.current && !mkvExtractionCompleteRef.current) {
+          mkvSubExtractorRef.current.prioritizeTime(currentPlayhead);
+        } else if (mkvExtractionCompleteRef.current && (!existingStreamed || existingStreamed.length === 0)) {
+          extractEmbeddedViaFfmpeg(sub, sessionId);
+        }
+        return;
+      }
+
+      if (isMp4Family) {
+        activeParsedCuesRef.current = [];
+        updateRenderedSubtitleLines([]);
+        extractMp4SubtitleTrack(fileObj, sub.trackId)
+          .then((fastVtt) => {
+            if (cancelled || sessionId !== activeLessonSessionRef.current) return;
+            if (fastVtt && fastVtt.includes('-->')) {
+              const parsed = parseVttToCues(fastVtt);
+              parsedCuesCacheRef.current.set(sub.id, parsed);
+              const vttBlob = new Blob([fastVtt], { type: 'text/vtt;charset=utf-8' });
+              const vttUrl = URL.createObjectURL(vttBlob);
+              customSubtitleBlobUrlsRef.current.add(vttUrl);
+              setEmbeddedVttUrls(prev => ({ ...prev, [sub.id]: vttUrl }));
+              if (activeEmbeddedTrackIdRef.current === sub.trackId) {
+                activeParsedCuesRef.current = parsed;
+                setSubtitleCuesVersion(v => v + 1);
+              }
+            } else {
+              // Fragmented MP4 or non-tx3g/wvtt -> fall back to FFmpeg WASM
+              extractEmbeddedViaFfmpeg(sub, sessionId);
+            }
+          })
+          .catch(() => {
+            if (cancelled || sessionId !== activeLessonSessionRef.current) return;
+            extractEmbeddedViaFfmpeg(sub, sessionId);
+          });
+        return () => {
+          cancelled = true;
+        };
+      }
+
+      // Exotic containers (MPEG-TS, AVI, etc.) -> FFmpeg WASM extraction
+      extractEmbeddedViaFfmpeg(sub, sessionId);
+      return;
+    }
+
+    // URL / VTT-backed tracks (companion folder or user-uploaded custom subtitle)
+    const cacheKey = track.url || track.id || '';
+    const cached = cacheKey ? parsedCuesCacheRef.current.get(cacheKey) : undefined;
+    if (cached) {
+      activeParsedCuesRef.current = cached;
+      setSubtitleCuesVersion(v => v + 1);
+      return;
+    }
+
+    if (track.vttText) {
+      const parsed = parseVttToCues(track.vttText);
+      if (cacheKey) parsedCuesCacheRef.current.set(cacheKey, parsed);
+      activeParsedCuesRef.current = parsed;
+      setSubtitleCuesVersion(v => v + 1);
+      return;
+    }
+
+    if (track.url) {
+      fetch(track.url)
+        .then(res => res.text())
+        .then(raw => {
+          if (cancelled) return;
+          const vtt = convertSubtitleToVtt(raw, `${track.label}.vtt`);
+          const parsed = parseVttToCues(vtt);
+          if (cacheKey) parsedCuesCacheRef.current.set(cacheKey, parsed);
+          activeParsedCuesRef.current = parsed;
+          setSubtitleCuesVersion(v => v + 1);
+        })
+        .catch(err => {
+          if (cancelled) return;
+          console.warn('[VideoPlayer] Failed loading subtitle cues from URL:', err);
+          activeParsedCuesRef.current = [];
+          updateRenderedSubtitleLines([]);
+        });
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    activeSubtitleTrack,
+    fileObj,
+    mediaInfo,
+    embeddedSubtitles,
+    isInPiP,
+    syncOrbitTrackElements,
+    readActiveStreamCues,
+    updateRenderedSubtitleLines,
+    extractEmbeddedViaFfmpeg
+  ]);
+
+  // 2. Listen to video.textTracks cuechange & addtrack for HLS / DASH / native stream subtitles
+  useEffect(() => {
+    const videoEl = videoRef.current;
+    if (!videoEl || !videoEl.textTracks) return;
+    const textTracks = videoEl.textTracks;
+    const isStreamSub =
+      activeSubtitleTrack?.sourceType === 'hls' ||
+      activeSubtitleTrack?.sourceType === 'dash' ||
+      activeSubtitleTrack?.sourceType === 'native';
+
+    const boundTracks: TextTrack[] = [];
+
+    const handleCueChange = () => {
+      if (isStreamSub) {
+        readActiveStreamCues();
+      }
+    };
+
+    const bindTrack = (tt: TextTrack) => {
+      const orbitTracks = new Set<TextTrack>();
+      trackElementsRef.current.forEach((el) => {
+        if (el?.track) orbitTracks.add(el.track);
+      });
+      if (orbitTracks.has(tt)) return;
+      if (!boundTracks.includes(tt)) {
+        tt.addEventListener('cuechange', handleCueChange);
+        boundTracks.push(tt);
+      }
+    };
+
+    const discoverNativeTracks = () => {
+      if (activeEngine !== 'native') return;
+      const orbitTracks = new Set<TextTrack>();
+      trackElementsRef.current.forEach((el) => {
+        if (el?.track) orbitTracks.add(el.track);
+      });
+      const nativeSubs: SubtitleTrackUrl[] = [];
+      let nativeIdx = 0;
+      for (let i = 0; i < textTracks.length; i++) {
+        const tt = textTracks[i];
+        if (orbitTracks.has(tt)) continue;
+        if (tt.kind === 'subtitles' || tt.kind === 'captions') {
+          const langCode = tt.language || 'und';
+          const resolved = langCode !== 'und' ? resolveLanguageName(langCode) : '';
+          nativeSubs.push({
+            id: `native_sub_${nativeIdx}_${langCode}`,
+            label: tt.label || resolved || `Track ${nativeIdx + 1}`,
+            srclang: langCode,
+            url: '',
+            sourceType: 'native',
+            streamTrackIndex: nativeIdx
+          });
+        }
+        nativeIdx++;
+      }
+      if (nativeSubs.length > 0) {
+        setStreamSubtitleTracks(prev => {
+          if (prev.length === nativeSubs.length && prev.every((p, idx) => p.id === nativeSubs[idx].id)) {
+            return prev;
+          }
+          return nativeSubs;
+        });
+      }
+    };
+
+    for (let i = 0; i < textTracks.length; i++) {
+      bindTrack(textTracks[i]);
+    }
+    discoverNativeTracks();
+    if (isStreamSub) readActiveStreamCues();
+
+    const handleAddTrack = (evt: TrackEvent) => {
+      if (evt.track) bindTrack(evt.track);
+      discoverNativeTracks();
+      if (isStreamSub) readActiveStreamCues();
+    };
+    const handleTrackChange = () => {
+      if (isStreamSub) readActiveStreamCues();
+    };
+
+    textTracks.addEventListener('addtrack', handleAddTrack);
+    textTracks.addEventListener('change', handleTrackChange);
+
+    return () => {
+      textTracks.removeEventListener('addtrack', handleAddTrack);
+      textTracks.removeEventListener('change', handleTrackChange);
+      boundTracks.forEach(tt => tt.removeEventListener('cuechange', handleCueChange));
+    };
+  }, [activeSubtitleTrack, activeEngine, isInPiP, readActiveStreamCues]);
+
+  // 3. Immediate cue evaluation (works even while paused!) + smooth 60fps rAF cue sync during playback
+  useEffect(() => {
+    if (!isSubtitlesActive) {
+      updateRenderedSubtitleLines([]);
+      return;
+    }
+    const isStreamSub =
+      activeSubtitleTrack?.sourceType === 'hls' ||
+      activeSubtitleTrack?.sourceType === 'dash' ||
+      activeSubtitleTrack?.sourceType === 'native';
+
+    if (isStreamSub) {
+      readActiveStreamCues();
+      return;
+    }
+
+    const currentT = videoRef.current ? videoRef.current.currentTime : currentTimeState;
+    evaluateParsedCuesAtTime(currentT);
+
+    if (!isPlaying) return;
+
+    let rafId = 0;
+    const tick = () => {
+      if (videoRef.current) {
+        evaluateParsedCuesAtTime(videoRef.current.currentTime);
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+    };
+  }, [
+    isSubtitlesActive,
+    activeSubtitleTrack,
+    subtitleCuesVersion,
+    subtitleSyncOffset,
+    isPlaying,
+    evaluateParsedCuesAtTime,
+    readActiveStreamCues,
+    updateRenderedSubtitleLines
+  ]);
+
+  // 4. Mirror live subtitle cues onto open Second-Screen / TV Cast window
+  useEffect(() => {
+    if (!isSecondScreenOpen) return;
+    updateSecondScreenSubtitle(secondScreenWinRef.current, isSubtitlesActive ? activeSubtitleLines : []);
+  }, [isSecondScreenOpen, isSubtitlesActive, activeSubtitleLines]);
+
+  const toggleSubtitles = useCallback(() => {
+    setShowSubtitleMenu(false);
+    setShowAudioMenu(false);
+    setShowSpeedMenu(false);
+    setShowQualityMenu(false);
+    setShowCastMenu(false);
+
+    if (allSubtitles.length === 0) {
+      if (bitmapEmbeddedSubtitles.length > 0) {
+        setShowSubtitleMenu(true);
+        showTimedNotice('Embedded tracks are bitmap-only (PGS/VobSub) — load an external .srt or .vtt file', 3800);
+        return;
+      }
+
+      if (subtitleFileInputRef.current) {
+        subtitleFileInputRef.current.click();
+      }
+      showTimedNotice('No subtitles found in video — choose a .vtt, .srt, .ass, or .sub file', 3500);
+      return;
+    }
+
+    const newOn = !isSubtitlesActive;
     setIsSubtitlesOn(newOn);
-    applySubtitleMode(newOn, selectedSubtitleIndex);
+    persistCaptionsPref(newOn);
 
     if (newOn) {
-      const activeTrack = allSubtitles[selectedSubtitleIndex] || allSubtitles[0];
-      setResumeNotice(`Captions On (${activeTrack?.label || 'Active'})`);
+      const targetIdx = safeSubtitleIndex >= 0 ? safeSubtitleIndex : 0;
+      if (targetIdx !== selectedSubtitleIndex) setSelectedSubtitleIndex(targetIdx);
+      const activeTrack = allSubtitles[targetIdx] || allSubtitles[0];
+      showTimedNotice(`Captions On (${activeTrack?.label || 'Active'})`, 2500);
     } else {
-      setResumeNotice('Captions Off');
+      showTimedNotice('Captions Off', 2200);
     }
-    setTimeout(() => setResumeNotice(''), 2500);
-  };
+  }, [
+    allSubtitles,
+    bitmapEmbeddedSubtitles,
+    isSubtitlesActive,
+    safeSubtitleIndex,
+    selectedSubtitleIndex,
+    persistCaptionsPref,
+    showTimedNotice
+  ]);
+
+  toggleSubtitlesRef.current = toggleSubtitles;
 
   const handleSelectSubtitleTrack = (index: number) => {
     if (index === -1) {
       setIsSubtitlesOn(false);
-      applySubtitleMode(false, selectedSubtitleIndex);
-      setResumeNotice('Captions Off');
+      persistCaptionsPref(false);
+      showTimedNotice('Captions Off', 2200);
     } else {
       setSelectedSubtitleIndex(index);
       setIsSubtitlesOn(true);
-      applySubtitleMode(true, index);
+      persistCaptionsPref(true);
       const activeTrack = allSubtitles[index];
-      setResumeNotice(`Captions: ${activeTrack?.label || 'Active'}`);
+      showTimedNotice(`Captions: ${activeTrack?.label || 'Active'}`, 2500);
     }
-    setTimeout(() => setResumeNotice(''), 2500);
     setShowSubtitleMenu(false);
   };
 
@@ -2243,30 +3101,45 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     if (!file) return;
 
     try {
-      const rawText = await file.text();
+      const rawText = await decodeSubtitleFile(file);
       const vttText = convertSubtitleToVtt(rawText, file.name);
-      const vttBlob = new Blob([vttText], { type: 'text/vtt' });
+      const parsedCues = parseVttToCues(vttText);
+      const vttBlob = new Blob([vttText], { type: 'text/vtt;charset=utf-8' });
       const trackUrl = URL.createObjectURL(vttBlob);
+      customSubtitleBlobUrlsRef.current.add(trackUrl);
+      parsedCuesCacheRef.current.set(trackUrl, parsedCues);
 
+      const videoBase = lessonName.replace(/\.[^/.]+$/, '');
+      const derived = deriveSubtitleMetadata(file.name, videoBase);
+      const cleanFileLabel = file.name.replace(/\.[^/.]+$/, '');
+      const label = derived.srclang !== 'und' && derived.label !== 'Default' && !derived.label.startsWith('Default (')
+        ? derived.label
+        : cleanFileLabel;
+
+      const trackId = `custom_sub_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
       const newTrack: SubtitleTrackUrl = {
-        label: file.name.replace(/\.[^/.]+$/, ''),
-        srclang: 'custom',
+        id: trackId,
+        label,
+        srclang: derived.srclang === 'und' ? 'custom' : derived.srclang,
         url: trackUrl,
-        isCustom: true
+        vttText,
+        isCustom: true,
+        sourceType: 'custom'
       };
 
-      const newIdx = allSubtitles.length;
+      pendingSelectSubtitleIdRef.current = trackId;
       setCustomSubtitles(prev => [...prev, newTrack]);
-      setSelectedSubtitleIndex(newIdx);
       setIsSubtitlesOn(true);
-      setTimeout(() => applySubtitleMode(true, newIdx), 100);
+      persistCaptionsPref(true);
 
-      setResumeNotice(`Loaded Subtitle: ${newTrack.label}`);
-      setTimeout(() => setResumeNotice(''), 3000);
+      if (parsedCues.length === 0) {
+        showTimedNotice(`Loaded "${newTrack.label}" — no timed cues detected in file`, 4000);
+      } else {
+        showTimedNotice(`Loaded Subtitle: ${newTrack.label} (${parsedCues.length} cues)`, 3000);
+      }
     } catch (err) {
       console.error('Failed to load subtitle file:', err);
-      setResumeNotice('Error loading subtitle file');
-      setTimeout(() => setResumeNotice(''), 3000);
+      showTimedNotice('Error loading subtitle file', 3200);
     }
 
     if (subtitleFileInputRef.current) {
@@ -2274,53 +3147,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     }
     setShowSubtitleMenu(false);
   };
-
-  const handleExtractEmbeddedSubtitle = async (sub: DetectedSubtitleTrack) => {
-    if (!fileObj || isExtractingSubtitle) return;
-    if (!sub.textBased) {
-      setResumeNotice(`${sub.codec} is a bitmap subtitle track (text tracks SRT/ASS/VTT supported)`);
-      setTimeout(() => setResumeNotice(''), 3500);
-      return;
-    }
-
-    const sessionId = activeLessonSessionRef.current;
-    setIsExtractingSubtitle(true);
-    setResumeNotice(`Extracting subtitle: ${sub.label}...`);
-    try {
-      const vttUrl = await extractUniversalSubtitleTrack(fileObj, sub.streamIndex);
-      if (sessionId !== activeLessonSessionRef.current) {
-        URL.revokeObjectURL(vttUrl);
-        return;
-      }
-
-      const newTrack: SubtitleTrackUrl = {
-        label: sub.label,
-        srclang: sub.languageCode || 'en',
-        url: vttUrl,
-        isCustom: true
-      };
-
-      const newIdx = allSubtitles.length;
-      setCustomSubtitles(prev => [...prev, newTrack]);
-      setSelectedSubtitleIndex(newIdx);
-      setIsSubtitlesOn(true);
-      setTimeout(() => applySubtitleMode(true, newIdx), 120);
-      setResumeNotice(`Captions On: ${sub.label}`);
-      setTimeout(() => setResumeNotice(''), 3000);
-    } catch (err) {
-      console.warn('Embedded subtitle extraction error:', err);
-      setResumeNotice(`Could not extract ${sub.label}`);
-      setTimeout(() => setResumeNotice(''), 3500);
-    } finally {
-      setIsExtractingSubtitle(false);
-      setShowSubtitleMenu(false);
-    }
-  };
-
-  // Sync subtitles track visibility
-  useEffect(() => {
-    applySubtitleMode(isSubtitlesOn, selectedSubtitleIndex);
-  }, [allSubtitles, isSubtitlesOn, selectedSubtitleIndex, applySubtitleMode]);
 
   const handleLoadedMetadata = () => {
     if (!videoRef.current) return;
@@ -2333,8 +3159,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       streamingAudioBridgeRef.current?.setDuration(videoDuration);
     }
 
-    // Apply subtitle track mode
-    applySubtitleMode(isSubtitlesOn, selectedSubtitleIndex);
+    // Synchronize subtitle track elements and evaluate cues at starting/resumed position
+    syncOrbitTrackElements();
+    if (isSubtitlesActive && activeParsedCuesRef.current.length > 0) {
+      evaluateParsedCuesAtTime(videoRef.current.currentTime);
+    }
 
     // Inspect native audioTracks if available
     const videoEl = videoRef.current as any;
@@ -2359,6 +3188,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       videoRef.current.currentTime = savedTime;
       setCurrentTimeState(savedTime);
       streamingAudioBridgeRef.current?.notifyTime(savedTime);
+      mkvSubExtractorRef.current?.prioritizeTime(savedTime);
+      if (isSubtitlesActive && activeParsedCuesRef.current.length > 0) {
+        evaluateParsedCuesAtTime(savedTime);
+      }
       if (audioRef.current && activeAudioTrack.url) {
         audioRef.current.currentTime = Math.max(0, savedTime + audioSyncOffset);
       }
@@ -2392,6 +3225,13 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     setCurrentTimeState(time);
     onTimeUpdate(time);
     streamingAudioBridgeRef.current?.notifyTime(time);
+    if (isSubtitlesActive) {
+      if (activeParsedCuesRef.current.length > 0) {
+        evaluateParsedCuesAtTime(time);
+      } else {
+        readActiveStreamCues();
+      }
+    }
 
     // Update buffered stream range indicator
     try {
@@ -2668,7 +3508,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           }}
           onSeeked={() => {
             if (videoRef.current) {
-              streamingAudioBridgeRef.current?.notifyTime(videoRef.current.currentTime);
+              const seekedTime = videoRef.current.currentTime;
+              streamingAudioBridgeRef.current?.notifyTime(seekedTime);
+              mkvSubExtractorRef.current?.prioritizeTime(seekedTime);
+              if (isSubtitlesActive) {
+                if (activeParsedCuesRef.current.length > 0) {
+                  evaluateParsedCuesAtTime(seekedTime);
+                } else {
+                  readActiveStreamCues();
+                }
+              }
               if (suppressNextAudioResyncRef.current) {
                 suppressNextAudioResyncRef.current = false;
                 return;
@@ -2690,18 +3539,125 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             cursor: 'pointer'
           }}
         >
-          {(allSubtitles || []).map((track, idx) => (
-            <track
-              key={`${track.url}_${idx}`}
-              kind="subtitles"
-              src={track.url}
-              srcLang={track.srclang || 'en'}
-              label={track.label}
-              default={isSubtitlesOn && idx === selectedSubtitleIndex}
-              onLoad={() => applySubtitleMode(isSubtitlesOn, selectedSubtitleIndex)}
-            />
-          ))}
+          {(allSubtitles || [])
+            .map((track, idx) => {
+              const trackKey = track.id || `${track.url}_${idx}`;
+              const resolvedUrl = track.url || (track.id ? embeddedVttUrls[track.id] : '');
+              if (!resolvedUrl) return null;
+              return (
+                <track
+                  key={trackKey}
+                  ref={(el) => {
+                    if (el) {
+                      trackElementsRef.current.set(trackKey, el);
+                      const shouldShowNative = Boolean(isInPiPRef.current && activeSubtitleTrack?.id === trackKey);
+                      try {
+                        el.track.mode = shouldShowNative ? 'showing' : 'disabled';
+                      } catch {
+                        // ignore
+                      }
+                    } else {
+                      trackElementsRef.current.delete(trackKey);
+                    }
+                  }}
+                  data-orbit-track="true"
+                  kind="subtitles"
+                  src={resolvedUrl}
+                  srcLang={track.srclang || 'en'}
+                  label={track.label}
+                  onLoad={syncOrbitTrackElements}
+                />
+              );
+            })}
         </video>
+
+        {/* Deterministic Custom Subtitle Overlay (works cleanly in docked view, fullscreen, pause & scrub; native <track> handles PiP) */}
+        {isSubtitlesActive && activeSubtitleLines.length > 0 && (
+          <div
+            className="vp-subtitle-overlay"
+            aria-live="polite"
+            style={{
+              position: 'absolute',
+              left: '50%',
+              bottom: isFullscreen ? (showControls ? '114px' : '32px') : '20px',
+              transform: 'translateX(-50%)',
+              width: 'min(92%, 960px)',
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              gap: '5px',
+              pointerEvents: 'none',
+              zIndex: 8,
+              transition: 'bottom 0.22s ease',
+              textAlign: 'center'
+            }}
+          >
+            {activeSubtitleLines.map((cueText, idx) => {
+              const sizeScale =
+                subtitleFontSize === 'sm' ? (isFullscreen ? 'clamp(0.92rem, 1.5vw, 1.25rem)' : 'clamp(0.82rem, 1.35vw, 0.98rem)')
+                  : subtitleFontSize === 'lg' ? (isFullscreen ? 'clamp(1.3rem, 2.35vw, 2rem)' : 'clamp(1.1rem, 2vw, 1.45rem)')
+                    : subtitleFontSize === 'xl' ? (isFullscreen ? 'clamp(1.55rem, 2.85vw, 2.4rem)' : 'clamp(1.28rem, 2.4vw, 1.75rem)')
+                      : (isFullscreen ? 'clamp(1.08rem, 1.9vw, 1.6rem)' : 'clamp(0.95rem, 1.65vw, 1.2rem)');
+              return (
+                <div
+                  key={idx}
+                  className="vp-subtitle-cue"
+                  style={{
+                    backgroundColor: 'rgba(8, 10, 16, 0.8)',
+                    color: '#ffffff',
+                    padding: isFullscreen ? '6px 15px' : '4px 12px',
+                    borderRadius: '6px',
+                    fontSize: sizeScale,
+                    lineHeight: 1.42,
+                    fontWeight: 500,
+                    textShadow: '0 1px 3px rgba(0, 0, 0, 0.95), 0 0 10px rgba(0, 0, 0, 0.75)',
+                    boxShadow: '0 4px 16px rgba(0, 0, 0, 0.4)',
+                    maxWidth: '100%',
+                    wordBreak: 'break-word'
+                  }}
+                >
+                  {renderFormattedSubtitleText(cueText)}
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Non-blocking Floating Pill for Embedded Subtitle Extraction Progress (FFmpeg fallback or initial MKV index) */}
+        {(subtitleExtractProgress || (streamingSubProgress && streamingSubProgress.state !== 'ready' && streamingSubProgress.state !== 'error' && activeSubtitleLines.length === 0)) && !codecJobProgress && (
+          <div style={{
+            position: 'absolute',
+            top: (audioBridgeProgress || streamingAudioStatus?.state === 'error') ? '56px' : '16px',
+            left: '50%',
+            transform: 'translateX(-50%)',
+            background: 'rgba(12, 14, 22, 0.72)',
+            backdropFilter: 'blur(12px)',
+            WebkitBackdropFilter: 'blur(12px)',
+            border: '1px solid rgba(99, 102, 241, 0.35)',
+            borderRadius: '999px',
+            padding: '6px 13px',
+            display: 'flex',
+            alignItems: 'center',
+            gap: '9px',
+            zIndex: 22,
+            boxShadow: '0 8px 24px rgba(0, 0, 0, 0.4)',
+            maxWidth: '92%',
+            pointerEvents: 'none'
+          }}>
+            <div style={{
+              width: '13px',
+              height: '13px',
+              border: '2px solid rgba(129, 140, 248, 0.3)',
+              borderTopColor: '#818cf8',
+              borderRadius: '50%',
+              animation: 'spin 0.7s linear infinite',
+              flexShrink: 0
+            }} />
+            <span style={{ fontSize: '0.76rem', color: '#ffffff', fontWeight: 500, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+              {subtitleExtractProgress ? subtitleExtractProgress.message : streamingSubProgress?.message}
+            </span>
+          </div>
+        )}
 
         {/* Non-blocking Floating Pill for Universal Audio Bridge (Only shown on errors or explicit one-shot conversions; live streaming runs silently) */}
         {(audioBridgeProgress || streamingAudioStatus?.state === 'error') && !codecJobProgress && (
@@ -4046,19 +5002,21 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                     e.stopPropagation();
                     setShowAudioMenu(false);
                     setShowSpeedMenu(false);
+                    setShowQualityMenu(false);
+                    setShowCastMenu(false);
                     setShowSubtitleMenu(prev => !prev);
                   }}
                   title={
-                    isSubtitlesOn
-                      ? `Turn off captions (C) — Active: ${allSubtitles[selectedSubtitleIndex]?.label || 'On'}`
+                    isSubtitlesActive
+                      ? `Turn off captions (C) — Active: ${activeSubtitleTrack?.label || 'On'}`
                       : allSubtitles.length > 0
                         ? `Turn on captions (C) — ${allSubtitles.length} track(s) available`
-                        : 'Closed Captions (C) — Click to load .vtt or .srt subtitle file'
+                        : 'Closed Captions (C) — Click to load .vtt, .srt, .ass, or .sub file'
                   }
                   style={{
                     background: 'none',
                     border: 'none',
-                    color: isSubtitlesOn ? 'var(--color-primary)' : 'rgba(255,255,255,0.85)',
+                    color: isSubtitlesActive ? 'var(--color-primary)' : 'rgba(255,255,255,0.85)',
                     cursor: 'pointer',
                     display: 'flex',
                     alignItems: 'center',
@@ -4076,16 +5034,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   }}
                 >
                   <div style={{
-                    border: isSubtitlesOn ? '1.5px solid var(--color-primary)' : '1.5px solid rgba(255,255,255,0.7)',
-                    backgroundColor: isSubtitlesOn ? 'var(--color-primary)' : 'transparent',
-                    color: isSubtitlesOn ? '#ffffff' : 'rgba(255,255,255,0.85)',
+                    border: isSubtitlesActive ? '1.5px solid var(--color-primary)' : '1.5px solid rgba(255,255,255,0.7)',
+                    backgroundColor: isSubtitlesActive ? 'var(--color-primary)' : 'transparent',
+                    color: isSubtitlesActive ? '#ffffff' : 'rgba(255,255,255,0.85)',
                     borderRadius: '3px',
                     padding: '1px 4px',
                     fontSize: '0.65rem',
                     fontWeight: 'bold',
                     lineHeight: '1.2',
                     letterSpacing: '0.5px',
-                    boxShadow: isSubtitlesOn ? '0 0 8px rgba(99, 102, 241, 0.4)' : 'none',
+                    boxShadow: isSubtitlesActive ? '0 0 8px rgba(99, 102, 241, 0.4)' : 'none',
                     transition: 'all 0.2s'
                   }}>
                     CC
@@ -4099,6 +5057,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                     e.stopPropagation();
                     setShowAudioMenu(false);
                     setShowSpeedMenu(false);
+                    setShowQualityMenu(false);
+                    setShowCastMenu(false);
                     setShowSubtitleMenu(prev => !prev);
                   }}
                   title="Subtitle & Caption Options"
@@ -4129,13 +5089,15 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                       position: 'absolute',
                       bottom: '84px',
                       left: 0,
-                      backgroundColor: 'rgba(20, 20, 25, 0.96)',
+                      backgroundColor: 'rgba(20, 20, 25, 0.97)',
                       border: '1px solid rgba(255,255,255,0.12)',
-                      borderRadius: '8px',
+                      borderRadius: '10px',
                       padding: '8px 0',
-                      minWidth: '220px',
-                      boxShadow: '0 8px 32px rgba(0,0,0,0.6)',
+                      minWidth: '250px',
+                      maxWidth: '300px',
+                      boxShadow: '0 8px 32px rgba(0,0,0,0.65)',
                       backdropFilter: 'blur(16px)',
+                      WebkitBackdropFilter: 'blur(16px)',
                       zIndex: 35,
                       display: 'flex',
                       flexDirection: 'column',
@@ -4150,25 +5112,27 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                       alignItems: 'center',
                       justifyContent: 'space-between'
                     }}>
-                      <span style={{ fontSize: '0.78rem', fontWeight: 600, color: 'rgba(255,255,255,0.9)' }}>
+                      <span style={{ fontSize: '0.78rem', fontWeight: 600, color: 'rgba(255,255,255,0.92)' }}>
                         Subtitles / Captions
                       </span>
-                      <span style={{ fontSize: '0.68rem', color: 'rgba(255,255,255,0.45)' }}>
-                        {allSubtitles.length} available
+                      <span style={{ fontSize: '0.68rem', color: 'rgba(255,255,255,0.48)' }}>
+                        {streamingSubProgress && streamingSubProgress.state === 'streaming'
+                          ? `Indexing ${streamingSubProgress.percent}%`
+                          : `${allSubtitles.length} available`}
                       </span>
                     </div>
 
                     {/* Track Options */}
-                    <div style={{ maxHeight: '180px', overflowY: 'auto', padding: '4px 0' }}>
+                    <div style={{ maxHeight: '190px', overflowY: 'auto', padding: '4px 0' }}>
                       {/* Off Option */}
                       <button
                         onClick={() => handleSelectSubtitleTrack(-1)}
                         style={{
                           width: '100%',
                           padding: '7px 14px',
-                          background: !isSubtitlesOn ? 'rgba(99, 102, 241, 0.15)' : 'none',
+                          background: !isSubtitlesActive ? 'rgba(99, 102, 241, 0.15)' : 'none',
                           border: 'none',
-                          color: !isSubtitlesOn ? 'var(--color-primary)' : 'rgba(255,255,255,0.8)',
+                          color: !isSubtitlesActive ? 'var(--color-primary)' : 'rgba(255,255,255,0.8)',
                           fontSize: '0.78rem',
                           textAlign: 'left',
                           cursor: 'pointer',
@@ -4178,22 +5142,22 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                           transition: 'background 0.15s'
                         }}
                         onMouseEnter={(e) => {
-                          if (isSubtitlesOn) e.currentTarget.style.backgroundColor = 'rgba(255,255,255,0.06)';
+                          if (isSubtitlesActive) e.currentTarget.style.backgroundColor = 'rgba(255,255,255,0.06)';
                         }}
                         onMouseLeave={(e) => {
-                          if (isSubtitlesOn) e.currentTarget.style.backgroundColor = 'transparent';
+                          if (isSubtitlesActive) e.currentTarget.style.backgroundColor = 'transparent';
                         }}
                       >
-                        <span style={{ fontWeight: !isSubtitlesOn ? 600 : 400 }}>Off</span>
-                        {!isSubtitlesOn && <Check size={14} color="var(--color-primary)" />}
+                        <span style={{ fontWeight: !isSubtitlesActive ? 600 : 400 }}>Off</span>
+                        {!isSubtitlesActive && <Check size={14} color="var(--color-primary)" />}
                       </button>
 
-                      {/* Subtitle Tracks */}
+                      {/* Active / Ready Subtitle Tracks */}
                       {allSubtitles.map((track, idx) => {
-                        const isSelected = isSubtitlesOn && selectedSubtitleIndex === idx;
+                        const isSelected = isSubtitlesActive && safeSubtitleIndex === idx;
                         return (
                           <button
-                            key={idx}
+                            key={track.id || idx}
                             onClick={() => handleSelectSubtitleTrack(idx)}
                             style={{
                               width: '100%',
@@ -4207,6 +5171,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                               display: 'flex',
                               alignItems: 'center',
                               justifyContent: 'space-between',
+                              gap: '8px',
                               transition: 'background 0.15s'
                             }}
                             onMouseEnter={(e) => {
@@ -4221,12 +5186,24 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                               whiteSpace: 'nowrap',
                               overflow: 'hidden',
                               textOverflow: 'ellipsis',
-                              maxWidth: '150px'
+                              maxWidth: '165px'
                             }}>
                               {track.label}
                             </span>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                              {track.srclang && track.srclang !== 'custom' && (
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '5px', flexShrink: 0 }}>
+                              {track.sourceType === 'embedded' && (
+                                <span style={{
+                                  fontSize: '0.58rem',
+                                  padding: '1px 4px',
+                                  borderRadius: '3px',
+                                  backgroundColor: 'rgba(99, 102, 241, 0.18)',
+                                  color: '#a5b4fc',
+                                  fontWeight: 600
+                                }}>
+                                  EMB
+                                </span>
+                              )}
+                              {track.srclang && track.srclang !== 'custom' && track.srclang !== 'und' && (
                                 <span style={{
                                   fontSize: '0.62rem',
                                   padding: '1px 4px',
@@ -4242,51 +5219,151 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                           </button>
                         );
                       })}
-                      {/* Embedded Container Subtitles (MKV/MP4 SRT/ASS/VTT) */}
-                      {embeddedSubtitles.length > 0 && (
+
+                      {/* Bitmap-only Embedded Subtitles (Blu-ray PGS / DVD VobSub — read-only notice) */}
+                      {bitmapEmbeddedSubtitles.length > 0 && (
                         <>
                           <div style={{
                             padding: '6px 14px 3px',
                             fontSize: '0.65rem',
                             fontWeight: 700,
                             textTransform: 'uppercase',
-                            color: 'rgba(255,255,255,0.45)',
+                            color: 'rgba(255,255,255,0.42)',
                             borderTop: '1px solid rgba(255,255,255,0.08)',
                             marginTop: '4px'
                           }}>
-                            Embedded in Container {isExtractingSubtitle ? '(Extracting...)' : ''}
+                            Image-Based Tracks (Unsupported)
                           </div>
-                          {embeddedSubtitles.map((sub) => (
+                          {bitmapEmbeddedSubtitles.map((sub) => (
                             <button
                               key={sub.id}
-                              onClick={() => handleExtractEmbeddedSubtitle(sub)}
-                              disabled={isExtractingSubtitle}
+                              onClick={() => showTimedNotice(`${sub.codec} is an image/bitmap track — load a text .srt/.vtt file instead`, 3800)}
                               style={{
                                 width: '100%',
-                                padding: '7px 14px',
+                                padding: '6px 14px',
                                 background: 'none',
                                 border: 'none',
-                                color: sub.textBased ? 'rgba(255,255,255,0.85)' : 'rgba(255,255,255,0.4)',
-                                fontSize: '0.76rem',
+                                color: 'rgba(255,255,255,0.42)',
+                                fontSize: '0.74rem',
                                 textAlign: 'left',
-                                cursor: isExtractingSubtitle ? 'wait' : 'pointer',
+                                cursor: 'not-allowed',
                                 display: 'flex',
                                 alignItems: 'center',
                                 justifyContent: 'space-between',
-                                transition: 'background 0.15s'
+                                gap: '8px'
                               }}
-                              onMouseEnter={(e) => e.currentTarget.style.backgroundColor = 'rgba(255,255,255,0.06)'}
-                              onMouseLeave={(e) => e.currentTarget.style.backgroundColor = 'transparent'}
                             >
-                              <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '150px' }}>
+                              <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '165px' }}>
                                 {sub.label}
                               </span>
-                              <span style={{ fontSize: '0.6rem', padding: '1px 5px', borderRadius: '3px', background: 'rgba(99,102,241,0.2)', color: '#a5b4fc' }}>
-                                {sub.textBased ? 'Extract' : 'Bitmap'}
+                              <span style={{
+                                fontSize: '0.58rem',
+                                padding: '1px 5px',
+                                borderRadius: '3px',
+                                flexShrink: 0,
+                                background: 'rgba(255,255,255,0.06)',
+                                color: 'rgba(255,255,255,0.45)'
+                              }}>
+                                Bitmap
                               </span>
                             </button>
                           ))}
                         </>
+                      )}
+                    </div>
+
+                    {/* Subtitle Size & Timing Controls */}
+                    <div style={{
+                      borderTop: '1px solid rgba(255,255,255,0.08)',
+                      padding: '7px 12px',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '6px'
+                    }}>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+                        <span style={{ fontSize: '0.68rem', color: 'rgba(255,255,255,0.55)' }}>Text Size</span>
+                        <div style={{ display: 'flex', gap: '3px' }}>
+                          {(['sm', 'md', 'lg', 'xl'] as const).map((sz) => {
+                            const active = subtitleFontSize === sz;
+                            return (
+                              <button
+                                key={sz}
+                                onClick={() => handleChangeSubtitleSize(sz)}
+                                style={{
+                                  background: active ? 'rgba(99, 102, 241, 0.28)' : 'rgba(255,255,255,0.07)',
+                                  border: active ? '1px solid rgba(99, 102, 241, 0.6)' : '1px solid transparent',
+                                  color: active ? '#c7d2fe' : 'rgba(255,255,255,0.75)',
+                                  cursor: 'pointer',
+                                  padding: '2px 7px',
+                                  borderRadius: '4px',
+                                  fontSize: '0.66rem',
+                                  fontWeight: active ? 700 : 500,
+                                  textTransform: 'uppercase'
+                                }}
+                              >
+                                {sz === 'sm' ? 'S' : sz === 'md' ? 'M' : sz === 'lg' ? 'L' : 'XL'}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      {isSubtitlesActive && activeSubtitleTrack?.sourceType !== 'hls' && activeSubtitleTrack?.sourceType !== 'dash' && activeSubtitleTrack?.sourceType !== 'native' && (
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
+                          <span style={{ fontSize: '0.68rem', color: 'rgba(255,255,255,0.55)' }}>
+                            Delay: <strong style={{ color: '#ffffff' }}>{subtitleSyncOffset > 0 ? `+${subtitleSyncOffset}s` : `${subtitleSyncOffset}s`}</strong>
+                          </span>
+                          <div style={{ display: 'flex', gap: '3px' }}>
+                            <button
+                              onClick={() => adjustSubtitleSync(-0.5)}
+                              title="Show subtitles 0.5s earlier"
+                              style={{
+                                background: 'rgba(255,255,255,0.08)',
+                                border: 'none',
+                                color: 'white',
+                                cursor: 'pointer',
+                                padding: '2px 5px',
+                                borderRadius: '3px',
+                                fontSize: '0.66rem'
+                              }}
+                            >
+                              -0.5s
+                            </button>
+                            <button
+                              onClick={() => {
+                                subtitleSyncOffsetRef.current = 0;
+                                setSubtitleSyncOffset(0);
+                              }}
+                              title="Reset subtitle timing offset"
+                              style={{
+                                background: 'rgba(255,255,255,0.08)',
+                                border: 'none',
+                                color: 'rgba(255,255,255,0.75)',
+                                cursor: 'pointer',
+                                padding: '2px 5px',
+                                borderRadius: '3px',
+                                fontSize: '0.66rem'
+                              }}
+                            >
+                              0s
+                            </button>
+                            <button
+                              onClick={() => adjustSubtitleSync(0.5)}
+                              title="Delay subtitles by +0.5s"
+                              style={{
+                                background: 'rgba(255,255,255,0.08)',
+                                border: 'none',
+                                color: 'white',
+                                cursor: 'pointer',
+                                padding: '2px 5px',
+                                borderRadius: '3px',
+                                fontSize: '0.66rem'
+                              }}
+                            >
+                              +0.5s
+                            </button>
+                          </div>
+                        </div>
                       )}
                     </div>
 
@@ -4296,13 +5373,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                       padding: '4px 6px 2px'
                     }}>
                       <button
-                        onClick={() => subtitleFileInputRef.current?.click()}
+                        onClick={() => {
+                          setShowSubtitleMenu(false);
+                          subtitleFileInputRef.current?.click();
+                        }}
                         style={{
                           width: '100%',
                           padding: '6px 10px',
                           background: 'none',
                           border: 'none',
-                          color: 'rgba(255,255,255,0.7)',
+                          color: 'rgba(255,255,255,0.78)',
                           fontSize: '0.74rem',
                           textAlign: 'left',
                           cursor: 'pointer',
@@ -4318,11 +5398,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                         }}
                         onMouseLeave={(e) => {
                           e.currentTarget.style.backgroundColor = 'transparent';
-                          e.currentTarget.style.color = 'rgba(255,255,255,0.7)';
+                          e.currentTarget.style.color = 'rgba(255,255,255,0.78)';
                         }}
                       >
                         <Upload size={12} />
-                        <span>Load Subtitle (.vtt, .srt, .ass, .ssa)...</span>
+                        <span>Load Subtitle (.vtt, .srt, .ass, .sub)...</span>
                       </button>
                     </div>
                   </div>

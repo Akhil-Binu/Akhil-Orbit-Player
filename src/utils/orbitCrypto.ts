@@ -282,10 +282,13 @@ export async function exportEncryptedOrbitCourse(
   courseData.flatLessons.forEach(lesson => {
     if (lesson.subtitles) {
       lesson.subtitles.forEach(sub => {
-        if (sub.file && !allFiles.some(f => f.path === sub.file?.name)) {
+        if (
+          sub.file &&
+          !allFiles.some(f => (sub.path && f.path === sub.path) || (f.name === sub.file?.name && f.size === sub.file?.size))
+        ) {
           allFiles.push({
             name: sub.file.name,
-            path: `${rootFolderName}/${sub.file.name}`,
+            path: sub.path || `${rootFolderName}/${sub.file.name}`,
             type: 'subtitle',
             file: sub.file,
             size: sub.file.size
@@ -295,7 +298,10 @@ export async function exportEncryptedOrbitCourse(
     }
     if (lesson.audioTracks) {
       lesson.audioTracks.forEach(track => {
-        if (track.file && !allFiles.some(f => f.path === track.file?.name)) {
+        if (
+          track.file &&
+          !allFiles.some(f => f.name === track.file?.name && f.size === track.file?.size)
+        ) {
           allFiles.push({
             name: track.file.name,
             path: `${rootFolderName}/${track.file.name}`,

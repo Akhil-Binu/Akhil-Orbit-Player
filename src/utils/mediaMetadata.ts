@@ -36,6 +36,8 @@ export interface DetectedSubtitleTrack {
   languageCode?: string;
   codec: string;
   textBased: boolean;
+  isDefault?: boolean;
+  isForced?: boolean;
 }
 
 export type PlaybackEngineType =
@@ -106,9 +108,17 @@ const LANGUAGE_MAP: Record<string, string> = {
   und: 'Undetermined'
 };
 
-function resolveLanguageName(code: string): string {
-  const clean = code.trim().toLowerCase();
-  return LANGUAGE_MAP[clean] || (clean.length <= 3 && clean !== 'und' ? clean.toUpperCase() : clean);
+export function resolveLanguageName(code: string): string {
+  const clean = code.trim().toLowerCase().replace(/_/g, '-');
+  if (!clean) return 'Undetermined';
+  if (LANGUAGE_MAP[clean]) return LANGUAGE_MAP[clean];
+  // Check primary subtag for BCP-47 tags like en-US, pt-BR, zh-CN, es-419
+  const base = clean.split('-')[0];
+  if (base && LANGUAGE_MAP[base]) {
+    const region = clean.slice(base.length + 1).toUpperCase();
+    return region ? `${LANGUAGE_MAP[base]} (${region})` : LANGUAGE_MAP[base];
+  }
+  return clean.length <= 3 && clean !== 'und' ? clean.toUpperCase() : clean;
 }
 
 // ==========================================
@@ -1191,49 +1201,239 @@ export async function extractMp4AudioTrack(file: File, trackId: number): Promise
   }
 }
 
-/**
- * Convert SubRip (.srt) subtitle text to standard WebVTT (.vtt) format for HTML5 video
- */
-export function srtToVtt(srtText: string): string {
-  const normalized = srtText.replace(/^\uFEFF/, '').replace(/\r\n|\r/g, '\n').trim();
-  const vttCues = normalized.replace(/(\d{1,2}:\d{2}:\d{2}),(\d{3})/g, (_match, time, ms) => {
-    const parts = time.split(':');
-    const hh = parts[0].padStart(2, '0');
-    return `${hh}:${parts[1]}:${parts[2]}.${ms}`;
-  });
-  return `WEBVTT\n\n${vttCues}`;
+export interface ParsedSubtitleCue {
+  startTime: number;
+  endTime: number;
+  text: string;
 }
 
 /**
- * Convert SubStation Alpha (.ass / .ssa) subtitle text to standard WebVTT (.vtt)
+ * Decodes raw subtitle bytes with BOM & fallback encoding detection
+ * (UTF-8, UTF-16LE, UTF-16BE, Windows-1252 / Latin-1).
+ */
+export function decodeSubtitleBuffer(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  if (bytes.length === 0) return '';
+
+  // 1. Explicit BOM checks
+  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    return new TextDecoder('utf-8').decode(bytes.subarray(3));
+  }
+  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+    try {
+      return new TextDecoder('utf-16le').decode(bytes.subarray(2));
+    } catch {
+      // fall through
+    }
+  }
+  if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+    try {
+      return new TextDecoder('utf-16be').decode(bytes.subarray(2));
+    } catch {
+      // fall through
+    }
+  }
+
+  // 2. BOM-less UTF-16 heuristic (many alternating NUL bytes in first 256 bytes)
+  const sampleLen = Math.min(bytes.length, 256);
+  if (sampleLen >= 16) {
+    let evenNulls = 0;
+    let oddNulls = 0;
+    for (let i = 0; i < sampleLen; i++) {
+      if (bytes[i] === 0) {
+        if (i % 2 === 0) evenNulls++;
+        else oddNulls++;
+      }
+    }
+    const pairs = sampleLen / 2;
+    if (oddNulls > pairs * 0.35 && evenNulls < pairs * 0.1) {
+      try {
+        return new TextDecoder('utf-16le').decode(bytes).replace(/^\uFEFF/, '');
+      } catch {
+        // fall through
+      }
+    }
+    if (evenNulls > pairs * 0.35 && oddNulls < pairs * 0.1) {
+      try {
+        return new TextDecoder('utf-16be').decode(bytes).replace(/^\uFEFF/, '');
+      } catch {
+        // fall through
+      }
+    }
+  }
+
+  // 3. Strict UTF-8 first, then Windows-1252 fallback (very common for downloaded .srt files)
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes).replace(/^\uFEFF/, '');
+  } catch {
+    try {
+      return new TextDecoder('windows-1252').decode(bytes).replace(/^\uFEFF/, '');
+    } catch {
+      return new TextDecoder('utf-8').decode(bytes).replace(/^\uFEFF/, '');
+    }
+  }
+}
+
+export async function decodeSubtitleFile(file: File | Blob): Promise<string> {
+  const buf = await file.arrayBuffer();
+  return decodeSubtitleBuffer(buf);
+}
+
+export function formatVttTimestamp(totalSec: number): string {
+  const clamped = Math.max(0, Number.isFinite(totalSec) ? totalSec : 0);
+  const totalMs = Math.round(clamped * 1000);
+  const ms = totalMs % 1000;
+  const totalWholeSec = Math.floor(totalMs / 1000);
+  const ss = totalWholeSec % 60;
+  const mm = Math.floor(totalWholeSec / 60) % 60;
+  const hh = Math.floor(totalWholeSec / 3600);
+  return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}.${String(ms).padStart(3, '0')}`;
+}
+
+function parseFlexibleSubtitleTime(raw: string): number | null {
+  const clean = raw.trim();
+  // HH:MM:SS.mmm or HH:MM:SS,mmm or H:M:S.m
+  const hms = clean.match(/^(\d{1,3}):(\d{1,2}):(\d{1,2})(?:[.,:](\d{1,3}))?$/);
+  if (hms) {
+    const h = parseInt(hms[1], 10);
+    const m = parseInt(hms[2], 10);
+    const s = parseInt(hms[3], 10);
+    const msStr = hms[4] ? hms[4].padEnd(3, '0').slice(0, 3) : '000';
+    return h * 3600 + m * 60 + s + parseInt(msStr, 10) / 1000;
+  }
+  // MM:SS.mmm or MM:SS,mmm
+  const msOnly = clean.match(/^(\d{1,2}):(\d{1,2})(?:[.,](\d{1,3}))?$/);
+  if (msOnly) {
+    const m = parseInt(msOnly[1], 10);
+    const s = parseInt(msOnly[2], 10);
+    const msStr = msOnly[3] ? msOnly[3].padEnd(3, '0').slice(0, 3) : '000';
+    return m * 60 + s + parseInt(msStr, 10) / 1000;
+  }
+  return null;
+}
+
+function sanitizeSubtitleCueText(raw: string): string {
+  return raw
+    .replace(/\0/g, '')
+    // Convert ASS italic/bold inline tags before stripping other override tags
+    .replace(/\{\\i1\}/gi, '<i>')
+    .replace(/\{\\i0\}/gi, '</i>')
+    .replace(/\{\\b1\}/gi, '<b>')
+    .replace(/\{\\b0\}/gi, '</b>')
+    .replace(/\{\\u1\}/gi, '<u>')
+    .replace(/\{\\u0\}/gi, '</u>')
+    // Strip remaining ASS/SSA override blocks like {\an8}, {\pos(...)}, {\fad(...)}
+    .replace(/\{\\[^}]*\}/g, '')
+    // Strip <font ...> and </font> wrappers (keep inner text)
+    .replace(/<\/?font\b[^>]*>/gi, '')
+    .trim();
+}
+
+function emitSortedVtt(cues: Array<{ start: number; end: number; text: string }>): string {
+  const valid = cues
+    .filter(c => Number.isFinite(c.start) && Number.isFinite(c.end) && c.text.trim().length > 0)
+    .map(c => ({
+      start: Math.max(0, c.start),
+      end: Math.max(c.start + 0.05, c.end),
+      text: c.text.trim()
+    }))
+    .sort((a, b) => a.start - b.start || a.end - b.end);
+
+  if (valid.length === 0) return 'WEBVTT\n\n';
+  return `WEBVTT\n\n${valid
+    .map(c => `${formatVttTimestamp(c.start)} --> ${formatVttTimestamp(c.end)}\n${c.text}`)
+    .join('\n\n')}\n`;
+}
+
+/**
+ * Convert SubRip (.srt) subtitle text to strict, spec-compliant WebVTT (.vtt).
+ * Handles missing blank lines, trailing X1/Y1 positioning coords, 1-2 digit ms,
+ * single-digit hours, missing spaces around -->, ASS tags, and BOM/CRLF.
+ */
+export function srtToVtt(srtText: string): string {
+  const lines = srtText.replace(/^\uFEFF/, '').replace(/\0/g, '').replace(/\r\n|\r/g, '\n').split('\n');
+  const timingRe = /^(\d{1,3}:\d{1,2}:\d{1,2}(?:[.,]\d{1,3})?|\d{1,2}:\d{1,2}(?:[.,]\d{1,3})?)\s*-->\s*(\d{1,3}:\d{1,2}:\d{1,2}(?:[.,]\d{1,3})?|\d{1,2}:\d{1,2}(?:[.,]\d{1,3})?)/;
+
+  const cues: Array<{ start: number; end: number; text: string }> = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const trimmed = lines[i].trim();
+    const match = trimmed.match(timingRe);
+    if (!match) {
+      i++;
+      continue;
+    }
+
+    const start = parseFlexibleSubtitleTime(match[1]);
+    const end = parseFlexibleSubtitleTime(match[2]);
+    i++;
+
+    const textLines: string[] = [];
+    while (i < lines.length) {
+      const cur = lines[i];
+      const curTrim = cur.trim();
+      if (!curTrim) {
+        i++;
+        break;
+      }
+      // Handle malformed SRTs missing a blank line before the next cue
+      if (timingRe.test(curTrim)) {
+        break;
+      }
+      if (/^\d+$/.test(curTrim) && i + 1 < lines.length && timingRe.test(lines[i + 1].trim())) {
+        break;
+      }
+      textLines.push(cur.replace(/\s+$/, ''));
+      i++;
+    }
+
+    if (start !== null && end !== null && textLines.length > 0) {
+      const clean = sanitizeSubtitleCueText(textLines.join('\n'));
+      if (clean) {
+        cues.push({ start, end, text: clean });
+      }
+    }
+  }
+
+  return emitSortedVtt(cues);
+}
+
+/**
+ * Convert SubStation Alpha (.ass / .ssa) subtitle text to standard WebVTT (.vtt).
+ * Skips vector drawing commands ({\p1}), preserves basic styling, and sorts chronologically.
  */
 export function assToVtt(assText: string): string {
-  const lines = assText.replace(/^\uFEFF/, '').replace(/\r\n|\r/g, '\n').split('\n');
-  const cues: string[] = [];
-  let formatFields: string[] = ['Layer', 'Start', 'End', 'Style', 'Name', 'MarginL', 'MarginR', 'MarginV', 'Effect', 'Text'];
+  const lines = assText.replace(/^\uFEFF/, '').replace(/\0/g, '').replace(/\r\n|\r/g, '\n').split('\n');
+  const cues: Array<{ start: number; end: number; text: string }> = [];
+  let formatFields: string[] = ['layer', 'start', 'end', 'style', 'name', 'marginl', 'marginr', 'marginv', 'effect', 'text'];
 
-  const formatAssTime = (t: string): string => {
+  const parseAssTime = (t: string): number | null => {
     const match = t.trim().match(/^(\d+):(\d{1,2}):(\d{1,2})[.:](\d{1,3})$/);
-    if (!match) return '00:00:00.000';
-    const hh = match[1].padStart(2, '0');
-    const mm = match[2].padStart(2, '0');
-    const ss = match[3].padStart(2, '0');
-    const frac = match[4].length === 2 ? `${match[4]}0` : match[4].padEnd(3, '0').slice(0, 3);
-    return `${hh}:${mm}:${ss}.${frac}`;
+    if (!match) return null;
+    const hh = parseInt(match[1], 10);
+    const mm = parseInt(match[2], 10);
+    const ss = parseInt(match[3], 10);
+    const fracStr = match[4].length === 2 ? `${match[4]}0` : match[4].padEnd(3, '0').slice(0, 3);
+    return hh * 3600 + mm * 60 + ss + parseInt(fracStr, 10) / 1000;
   };
 
   let inEvents = false;
+  let sawSection = false;
   for (const rawLine of lines) {
     const line = rawLine.trim();
+    if (!line) continue;
     if (line.toLowerCase() === '[events]') {
       inEvents = true;
+      sawSection = true;
       continue;
     }
     if (line.startsWith('[') && line.endsWith(']')) {
       inEvents = false;
+      sawSection = true;
       continue;
     }
-    if (!inEvents) continue;
+    if (sawSection && !inEvents) continue;
 
     if (line.toLowerCase().startsWith('format:')) {
       formatFields = line.slice(7).split(',').map(f => f.trim().toLowerCase());
@@ -1261,81 +1461,580 @@ export function assToVtt(assText: string): string {
       const endRaw = parts[endIdx >= 0 ? endIdx : 2] || '';
       const textRaw = parts[textIdx >= 0 ? textIdx : parts.length - 1] || '';
 
-      const cleanText = textRaw
-        .replace(/\{[^}]*\}/g, '') // Strip ASS override tags {\pos...}, {\an8}, etc.
-        .replace(/\\N|\\n/g, '\n')
-        .replace(/\\h/g, ' ')
-        .trim();
+      // Skip ASS vector drawing commands like {\p1}m 0 0 l 100 0...
+      if (/\{[^}]*\\p[1-9]\d*[^}]*\}/i.test(textRaw)) continue;
 
-      if (startRaw && endRaw && cleanText) {
-        cues.push(`${formatAssTime(startRaw)} --> ${formatAssTime(endRaw)}\n${cleanText}`);
+      const cleanText = sanitizeSubtitleCueText(
+        textRaw
+          .replace(/\\N|\\n/g, '\n')
+          .replace(/\\h/g, ' ')
+      );
+
+      const start = parseAssTime(startRaw);
+      const end = parseAssTime(endRaw);
+      if (start !== null && end !== null && cleanText) {
+        cues.push({ start, end, text: cleanText });
       }
     }
   }
 
-  return `WEBVTT\n\n${cues.join('\n\n')}`;
+  return emitSortedVtt(cues);
 }
 
 /**
  * Convert YouTube .sbv subtitle text to WebVTT
  */
 export function sbvToVtt(sbvText: string): string {
-  const normalized = sbvText.replace(/^\uFEFF/, '').replace(/\r\n|\r/g, '\n').trim();
-  const vttCues = normalized.replace(
-    /^(\d{1,2}:\d{2}:\d{2}\.\d{3}),(\d{1,2}:\d{2}:\d{2}\.\d{3})/gm,
-    (_m, start, end) => {
-      const pad = (ts: string) => ts.split(':')[0].length === 1 ? `0${ts}` : ts;
-      return `${pad(start)} --> ${pad(end)}`;
+  const lines = sbvText.replace(/^\uFEFF/, '').replace(/\0/g, '').replace(/\r\n|\r/g, '\n').split('\n');
+  const timingRe = /^(\d{1,2}:\d{2}:\d{2}[.,]\d{1,3})\s*,\s*(\d{1,2}:\d{2}:\d{2}[.,]\d{1,3})\s*$/;
+  const cues: Array<{ start: number; end: number; text: string }> = [];
+
+  let i = 0;
+  while (i < lines.length) {
+    const match = lines[i].trim().match(timingRe);
+    if (!match) {
+      i++;
+      continue;
     }
-  );
-  return `WEBVTT\n\n${vttCues}`;
-}
+    const start = parseFlexibleSubtitleTime(match[1]);
+    const end = parseFlexibleSubtitleTime(match[2]);
+    i++;
 
-/**
- * Convert .lrc lyric timestamp file to WebVTT
- */
-export function lrcToVtt(lrcText: string): string {
-  const lines = lrcText.replace(/^\uFEFF/, '').replace(/\r\n|\r/g, '\n').split('\n');
-  const entries: Array<{ time: number; text: string }> = [];
-
-  for (const line of lines) {
-    const match = line.match(/^\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\](.*)$/);
-    if (match) {
-      const min = parseInt(match[1], 10);
-      const sec = parseInt(match[2], 10);
-      const frac = match[3] ? parseInt(match[3].padEnd(3, '0').slice(0, 3), 10) : 0;
-      const text = match[4].trim();
-      if (text) {
-        entries.push({ time: min * 60 + sec + frac / 1000, text });
-      }
+    const textLines: string[] = [];
+    while (i < lines.length && lines[i].trim() && !timingRe.test(lines[i].trim())) {
+      textLines.push(lines[i].replace(/\s+$/, ''));
+      i++;
+    }
+    if (start !== null && end !== null && textLines.length > 0) {
+      const clean = sanitizeSubtitleCueText(textLines.join('\n'));
+      if (clean) cues.push({ start, end, text: clean });
     }
   }
 
-  const fmt = (sec: number) => {
-    const hh = Math.floor(sec / 3600).toString().padStart(2, '0');
-    const mm = Math.floor((sec % 3600) / 60).toString().padStart(2, '0');
-    const ss = Math.floor(sec % 60).toString().padStart(2, '0');
-    const ms = Math.round((sec % 1) * 1000).toString().padStart(3, '0');
-    return `${hh}:${mm}:${ss}.${ms}`;
-  };
-
-  const cues = entries.map((e, idx) => {
-    const nextTime = idx + 1 < entries.length ? entries[idx + 1].time : e.time + 4;
-    return `${fmt(e.time)} --> ${fmt(Math.max(e.time + 0.5, nextTime))}\n${e.text}`;
-  });
-  return `WEBVTT\n\n${cues.join('\n\n')}`;
+  return emitSortedVtt(cues);
 }
 
 /**
- * Unified subtitle converter supporting .vtt, .srt, .ass, .ssa, .sbv, .lrc
+ * Convert MicroDVD ({start}{end}Text) and SubViewer (.sub) subtitle text to WebVTT
+ */
+export function subToVtt(subText: string, defaultFps: number = 25): string {
+  const normalized = subText.replace(/^\uFEFF/, '').replace(/\0/g, '').replace(/\r\n|\r/g, '\n');
+  const lines = normalized.split('\n');
+
+  // Check MicroDVD format: {startFrame}{endFrame}Text|Line2
+  const microDvdRe = /^\{(\d+)\}\{(\d+)\}(.+)$/;
+  if (lines.some(l => microDvdRe.test(l.trim()))) {
+    let fps = defaultFps;
+    const cues: Array<{ start: number; end: number; text: string }> = [];
+
+    for (const rawLine of lines) {
+      const match = rawLine.trim().match(microDvdRe);
+      if (!match) continue;
+      const startFrame = parseInt(match[1], 10);
+      const endFrame = parseInt(match[2], 10);
+      const rawText = match[3].trim();
+
+      // MicroDVD FPS declaration line e.g. {1}{1}23.976
+      if ((startFrame === 1 && endFrame === 1) || (startFrame === 0 && endFrame === 0)) {
+        const parsedFps = parseFloat(rawText);
+        if (Number.isFinite(parsedFps) && parsedFps >= 10 && parsedFps <= 120) {
+          fps = parsedFps;
+          continue;
+        }
+      }
+
+      const styledLines = rawText.split('|').map(seg => {
+        const hasItalic = /\{y:i\}/i.test(seg);
+        const hasBold = /\{y:b\}/i.test(seg);
+        const hasUnderline = /\{y:u\}/i.test(seg);
+        let textSeg = seg.replace(/\{[^}]*\}/g, '').trim();
+        if (!textSeg) return '';
+        if (hasUnderline) textSeg = `<u>${textSeg}</u>`;
+        if (hasItalic) textSeg = `<i>${textSeg}</i>`;
+        if (hasBold) textSeg = `<b>${textSeg}</b>`;
+        return textSeg;
+      }).filter(Boolean);
+      const clean = sanitizeSubtitleCueText(styledLines.join('\n'));
+      if (clean) {
+        cues.push({ start: startFrame / fps, end: Math.max((startFrame + 1) / fps, endFrame / fps), text: clean });
+      }
+    }
+    return emitSortedVtt(cues);
+  }
+
+  // SubViewer format: HH:MM:SS.cc,HH:MM:SS.cc \n Text[br]Line2
+  const subViewerRe = /^(\d{1,2}:\d{2}:\d{2}[.,]\d{1,3})\s*,\s*(\d{1,2}:\d{2}:\d{2}[.,]\d{1,3})\s*$/;
+  if (lines.some(l => subViewerRe.test(l.trim()))) {
+    const cues: Array<{ start: number; end: number; text: string }> = [];
+    let i = 0;
+    while (i < lines.length) {
+      const match = lines[i].trim().match(subViewerRe);
+      if (!match) {
+        i++;
+        continue;
+      }
+      const start = parseFlexibleSubtitleTime(match[1]);
+      const end = parseFlexibleSubtitleTime(match[2]);
+      i++;
+      const textLines: string[] = [];
+      while (i < lines.length && lines[i].trim() && !subViewerRe.test(lines[i].trim())) {
+        textLines.push(lines[i].trim().replace(/\[br\]/gi, '\n'));
+        i++;
+      }
+      if (start !== null && end !== null && textLines.length > 0) {
+        const clean = sanitizeSubtitleCueText(textLines.join('\n'));
+        if (clean) cues.push({ start, end, text: clean });
+      }
+    }
+    return emitSortedVtt(cues);
+  }
+
+  return srtToVtt(subText);
+}
+
+/**
+ * Convert .lrc lyric timestamp file to WebVTT (supports multiple timestamps per line)
+ */
+export function lrcToVtt(lrcText: string): string {
+  const lines = lrcText.replace(/^\uFEFF/, '').replace(/\0/g, '').replace(/\r\n|\r/g, '\n').split('\n');
+  const entries: Array<{ time: number; text: string }> = [];
+  const tagRe = /\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]/g;
+
+  for (const line of lines) {
+    const timestamps: number[] = [];
+    let match: RegExpExecArray | null;
+    tagRe.lastIndex = 0;
+    while ((match = tagRe.exec(line)) !== null) {
+      const min = parseInt(match[1], 10);
+      const sec = parseInt(match[2], 10);
+      const frac = match[3] ? parseInt(match[3].padEnd(3, '0').slice(0, 3), 10) : 0;
+      timestamps.push(min * 60 + sec + frac / 1000);
+    }
+    if (timestamps.length === 0) continue;
+    const text = line.replace(tagRe, '').trim();
+    if (!text) continue;
+    for (const t of timestamps) {
+      entries.push({ time: t, text });
+    }
+  }
+
+  entries.sort((a, b) => a.time - b.time);
+
+  const cues = entries.map((e, idx) => {
+    const nextTime = idx + 1 < entries.length ? entries[idx + 1].time : e.time + 4;
+    return { start: e.time, end: Math.max(e.time + 0.5, nextTime), text: e.text };
+  });
+  return emitSortedVtt(cues);
+}
+
+/**
+ * Normalizes a WebVTT document (strips BOM/CRLF, repairs commas/spacing in cue timings,
+ * or falls back to SRT conversion if a .vtt file is missing its WEBVTT header).
+ */
+export function normalizeVtt(vttText: string): string {
+  const cleaned = vttText.replace(/^\uFEFF/, '').replace(/\0/g, '').replace(/\r\n|\r/g, '\n');
+  const trimmedStart = cleaned.trimStart();
+  if (!/^WEBVTT(?:\s|$)/i.test(trimmedStart)) {
+    return srtToVtt(cleaned);
+  }
+  // Repair occasional comma decimals or missing spaces around --> in VTT timing lines
+  const lines = trimmedStart.split('\n');
+  const repaired = lines.map((line) => {
+    if (!line.includes('-->')) return line;
+    const m = line.match(
+      /^\s*(\d{1,3}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?)\s*-->\s*(\d{1,3}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?)(.*)$/
+    );
+    if (!m) return line;
+    const start = parseFlexibleSubtitleTime(m[1]);
+    const end = parseFlexibleSubtitleTime(m[2]);
+    if (start === null || end === null) return line;
+    const settings = m[3] ? m[3].trim() : '';
+    return settings
+      ? `${formatVttTimestamp(start)} --> ${formatVttTimestamp(end)} ${settings}`
+      : `${formatVttTimestamp(start)} --> ${formatVttTimestamp(end)}`;
+  });
+  return repaired.join('\n');
+}
+
+/**
+ * Unified subtitle converter supporting .vtt, .srt, .ass, .ssa, .sbv, .sub, .lrc
  */
 export function convertSubtitleToVtt(rawText: string, fileName: string): string {
   const ext = fileName.split('.').pop()?.toLowerCase() || '';
-  if (ext === 'vtt' || rawText.trimStart().startsWith('WEBVTT')) return rawText;
-  if (ext === 'ass' || ext === 'ssa' || rawText.includes('[Script Info]')) return assToVtt(rawText);
-  if (ext === 'sbv') return sbvToVtt(rawText);
-  if (ext === 'lrc') return lrcToVtt(rawText);
-  return srtToVtt(rawText);
+  const stripped = rawText.replace(/^\uFEFF/, '').replace(/\0/g, '');
+  const trimmedStart = stripped.trimStart();
+
+  if (ext === 'ass' || ext === 'ssa' || /\[Script Info\]/i.test(trimmedStart) || (/\[Events\]/i.test(stripped) && /^Dialogue:/im.test(stripped))) {
+    return assToVtt(stripped);
+  }
+  if (/^WEBVTT(?:\s|$)/i.test(trimmedStart)) {
+    return normalizeVtt(stripped);
+  }
+  if (ext === 'vtt') return normalizeVtt(stripped);
+  if (ext === 'sbv') return sbvToVtt(stripped);
+  if (ext === 'lrc') return lrcToVtt(stripped);
+  if (ext === 'sub') return subToVtt(stripped);
+  if (/^\{\d+\}\{\d+\}/m.test(trimmedStart)) return subToVtt(stripped);
+  if (/^\d{1,2}:\d{2}:\d{2}[.,]\d{1,3}\s*,\s*\d{1,2}:\d{2}:\d{2}[.,]\d{1,3}\s*$/m.test(trimmedStart)) {
+    return sbvToVtt(stripped);
+  }
+  return srtToVtt(stripped);
+}
+
+function decodeHtmlEntities(text: string): string {
+  return text
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&#x([0-9a-f]+);/gi, (_m, hex) => {
+      const code = parseInt(hex, 16);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&#(\d+);/g, (_m, dec) => {
+      const code = parseInt(dec, 10);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
+    });
+}
+
+function cleanVttCueDisplayText(raw: string): string {
+  // Keep <i>, <b>, <u> tags; strip WebVTT timestamps (<00:01:02.000>), voice (<v Name>), class (<c.x>), ruby, etc.
+  const stripped = raw
+    .replace(/<\d{1,2}:\d{2}(?::\d{2})?\.\d{3}>/g, '')
+    .replace(/<\/?(?!i\b|b\b|u\b)[a-z][^>]*>/gi, '')
+    .replace(/\{\\[^}]*\}/g, '');
+  return decodeHtmlEntities(stripped).trim();
+}
+
+/**
+ * Deterministic WebVTT cue parser for instant, browser-independent subtitle rendering & transcript display.
+ * Properly skips NOTE / STYLE / REGION blocks and preserves numeric dialogue lines.
+ */
+export function parseVttToCues(vttText: string): ParsedSubtitleCue[] {
+  const normalized = vttText.replace(/^\uFEFF/, '').replace(/\0/g, '').replace(/\r\n|\r/g, '\n');
+  const blocks = normalized.split(/\n{2,}/);
+  const cues: ParsedSubtitleCue[] = [];
+  const timingRe = /^(\d{1,3}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?)\s*-->\s*(\d{1,3}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?)/;
+
+  for (const rawBlock of blocks) {
+    const lines = rawBlock.split('\n').map(l => l.replace(/\s+$/, ''));
+    const firstNonEmptyIdx = lines.findIndex(l => l.trim().length > 0);
+    if (firstNonEmptyIdx === -1) continue;
+
+    const firstLine = lines[firstNonEmptyIdx].trim();
+    if (/^(WEBVTT|NOTE|STYLE|REGION)(?:\s|$)/i.test(firstLine)) {
+      continue;
+    }
+
+    // Timing line is either the first line of the block, or the second line after a cue identifier
+    let timingIdx = -1;
+    for (let j = firstNonEmptyIdx; j < Math.min(lines.length, firstNonEmptyIdx + 2); j++) {
+      if (timingRe.test(lines[j].trim())) {
+        timingIdx = j;
+        break;
+      }
+    }
+    if (timingIdx === -1) continue;
+
+    const match = lines[timingIdx].trim().match(timingRe);
+    if (!match) continue;
+
+    const startTime = parseFlexibleSubtitleTime(match[1]);
+    const endTime = parseFlexibleSubtitleTime(match[2]);
+    if (startTime === null || endTime === null) continue;
+
+    const textRaw = lines.slice(timingIdx + 1).join('\n');
+    const cleanText = cleanVttCueDisplayText(textRaw);
+    if (!cleanText) continue;
+
+    cues.push({
+      startTime,
+      endTime: Math.max(startTime + 0.05, endTime),
+      text: cleanText
+    });
+  }
+
+  cues.sort((a, b) => a.startTime - b.startTime || a.endTime - b.endTime);
+  return cues;
+}
+
+/**
+ * Fast offline pure-JS extractor for embedded MP4/MOV text subtitles (tx3g / mov_text / wvtt).
+ * Runs in milliseconds with zero FFmpeg WASM download; returns null if unsupported so callers fall back to FFmpeg.
+ */
+export async function extractMp4SubtitleTrack(file: File, trackId: number): Promise<string | null> {
+  try {
+    const moovSlice = await findAndReadMp4Moov(file);
+    if (!moovSlice) return null;
+
+    const view = new DataView(moovSlice);
+    const rootBoxes = scanMp4Boxes(view, 0, moovSlice.byteLength);
+    const moov = rootBoxes.find(b => b.type === 'moov');
+    const mStart = moov ? moov.start : 8;
+    const mEnd = moov ? moov.end : moovSlice.byteLength;
+    const moovChildren = scanMp4Boxes(view, mStart, mEnd);
+    const trakBoxes = moovChildren.filter(b => b.type === 'trak');
+
+    // Movie timescale from mvhd (needed for edts -> elst edit-list timing offsets)
+    let movieTimescale = 1000;
+    const mvhd = moovChildren.find(b => b.type === 'mvhd');
+    if (mvhd && mvhd.start + 16 <= mvhd.end) {
+      const mvhdVer = view.getUint8(mvhd.start);
+      const ts = mvhdVer === 0 ? view.getUint32(mvhd.start + 12) : view.getUint32(mvhd.start + 20);
+      if (ts > 0) movieTimescale = ts;
+    }
+
+    let targetTrak: Mp4Box | null = null;
+    for (const trak of trakBoxes) {
+      const trakChildren = scanMp4Boxes(view, trak.start, trak.end);
+      const mdia = trakChildren.find(b => b.type === 'mdia');
+      if (!mdia) continue;
+      const mdiaChildren = scanMp4Boxes(view, mdia.start, mdia.end);
+      const hdlr = mdiaChildren.find(b => b.type === 'hdlr');
+      if (!hdlr) continue;
+      let hType = '';
+      for (let i = 0; i < 4; i++) hType += String.fromCharCode(view.getUint8(hdlr.start + 8 + i));
+      if (hType !== 'sbtl' && hType !== 'text' && hType !== 'subt') continue;
+
+      const tkhd = trakChildren.find(b => b.type === 'tkhd');
+      if (tkhd) {
+        const ver = view.getUint8(tkhd.start);
+        const tid = ver === 0 ? view.getUint32(tkhd.start + 12) : view.getUint32(tkhd.start + 20);
+        if (tid === trackId) {
+          targetTrak = trak;
+          break;
+        }
+      }
+    }
+
+    if (!targetTrak) return null;
+
+    const trakChildren = scanMp4Boxes(view, targetTrak.start, targetTrak.end);
+    const mdia = trakChildren.find(b => b.type === 'mdia');
+    if (!mdia) return null;
+    const mdiaChildren = scanMp4Boxes(view, mdia.start, mdia.end);
+
+    const mdhd = mdiaChildren.find(b => b.type === 'mdhd');
+    if (!mdhd) return null;
+    const mdhdVer = view.getUint8(mdhd.start);
+    const timescale = mdhdVer === 0 ? view.getUint32(mdhd.start + 12) : view.getUint32(mdhd.start + 20);
+    if (!timescale || timescale <= 0) return null;
+
+    // Parse optional edts -> elst edit list offset (very common when FFmpeg muxes mov_text with leading silence!)
+    let editListOffsetSec = 0;
+    const edts = trakChildren.find(b => b.type === 'edts');
+    if (edts) {
+      const elst = scanMp4Boxes(view, edts.start, edts.end).find(b => b.type === 'elst');
+      if (elst && elst.start + 8 <= elst.end) {
+        const elstVer = view.getUint8(elst.start);
+        const entryCount = view.getUint32(elst.start + 4);
+        let ePos = elst.start + 8;
+        for (let e = 0; e < entryCount; e++) {
+          if (elstVer === 0) {
+            if (ePos + 12 > elst.end) break;
+            const segDur = view.getUint32(ePos);
+            const mediaTime = view.getInt32(ePos + 4);
+            ePos += 12;
+            if (mediaTime === -1) {
+              editListOffsetSec += segDur / movieTimescale;
+            } else {
+              editListOffsetSec -= mediaTime / timescale;
+              break;
+            }
+          } else {
+            if (ePos + 20 > elst.end) break;
+            const segDur = Number(view.getBigUint64(ePos));
+            const mediaTime = Number(view.getBigInt64(ePos + 8));
+            ePos += 20;
+            if (mediaTime === -1) {
+              editListOffsetSec += segDur / movieTimescale;
+            } else {
+              editListOffsetSec -= mediaTime / timescale;
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    const minf = mdiaChildren.find(b => b.type === 'minf');
+    if (!minf) return null;
+    const stbl = scanMp4Boxes(view, minf.start, minf.end).find(b => b.type === 'stbl');
+    if (!stbl) return null;
+    const stblChildren = scanMp4Boxes(view, stbl.start, stbl.end);
+
+    const stsd = stblChildren.find(b => b.type === 'stsd');
+    const stts = stblChildren.find(b => b.type === 'stts');
+    const stsz = stblChildren.find(b => b.type === 'stsz');
+    const stco = stblChildren.find(b => b.type === 'stco' || b.type === 'co64');
+    const stsc = stblChildren.find(b => b.type === 'stsc');
+    if (!stsd || !stts || !stsz || !stco || !stsc) return null;
+
+    let sampleFourcc = '';
+    if (stsd.start + 16 <= stsd.end) {
+      for (let i = 0; i < 4; i++) sampleFourcc += String.fromCharCode(view.getUint8(stsd.start + 12 + i));
+    }
+    const isTx3g = sampleFourcc === 'tx3g' || sampleFourcc === 'text';
+    const isWvtt = sampleFourcc === 'wvtt';
+    if (!isTx3g && !isWvtt) return null;
+
+    // Sample sizes
+    const fixedSize = view.getUint32(stsz.start + 4);
+    const sampleCount = view.getUint32(stsz.start + 8);
+    if (sampleCount === 0 || sampleCount > 50000) return null;
+    const sampleSizes: number[] = new Array(sampleCount);
+    if (fixedSize !== 0) {
+      sampleSizes.fill(fixedSize);
+    } else {
+      let sPos = stsz.start + 12;
+      for (let i = 0; i < sampleCount; i++) {
+        sampleSizes[i] = view.getUint32(sPos);
+        sPos += 4;
+      }
+    }
+
+    // Sample durations from stts
+    const sttsCount = view.getUint32(stts.start + 4);
+    const sampleDurations: number[] = [];
+    let tPos = stts.start + 8;
+    for (let i = 0; i < sttsCount && sampleDurations.length < sampleCount; i++) {
+      const count = view.getUint32(tPos);
+      const delta = view.getUint32(tPos + 4);
+      tPos += 8;
+      for (let k = 0; k < count && sampleDurations.length < sampleCount; k++) {
+        sampleDurations.push(delta);
+      }
+    }
+
+    // Chunk offsets
+    const isCo64 = stco.type === 'co64';
+    const chunkCount = view.getUint32(stco.start + 4);
+    const chunkOffsets: number[] = new Array(chunkCount);
+    let cPos = stco.start + 8;
+    for (let i = 0; i < chunkCount; i++) {
+      chunkOffsets[i] = isCo64 ? Number(view.getBigUint64(cPos)) : view.getUint32(cPos);
+      cPos += isCo64 ? 8 : 4;
+    }
+
+    // Sample-to-chunk
+    const stscCount = view.getUint32(stsc.start + 4);
+    const stscEntries: Array<{ firstChunk: number; samplesPerChunk: number }> = [];
+    let scPos = stsc.start + 8;
+    for (let i = 0; i < stscCount; i++) {
+      stscEntries.push({
+        firstChunk: view.getUint32(scPos),
+        samplesPerChunk: view.getUint32(scPos + 4)
+      });
+      scPos += 12;
+    }
+
+    const decoder = new TextDecoder('utf-8');
+    const cues: Array<{ start: number; end: number; text: string }> = [];
+
+    // Precompute per-chunk sample ranges so we can read chunks in fast parallel batches (64x faster!)
+    interface ChunkJob {
+      offset: number;
+      byteLen: number;
+      firstSampleIdx: number;
+      sampleCountInChunk: number;
+      startTicks: number;
+    }
+    const chunkJobs: ChunkJob[] = [];
+    let sampleIdx = 0;
+    let currentTicks = 0;
+    let stscIdx = 0;
+
+    for (let c = 0; c < chunkCount && sampleIdx < sampleCount; c++) {
+      const chunkOneBased = c + 1;
+      while (stscIdx + 1 < stscEntries.length && chunkOneBased >= stscEntries[stscIdx + 1].firstChunk) {
+        stscIdx++;
+      }
+      const countInChunk = stscEntries[stscIdx]?.samplesPerChunk || 0;
+      let chunkByteLen = 0;
+      let chunkTicks = 0;
+      for (let s = 0; s < countInChunk && sampleIdx + s < sampleCount; s++) {
+        chunkByteLen += sampleSizes[sampleIdx + s];
+        chunkTicks += sampleDurations[sampleIdx + s] ?? 0;
+      }
+      chunkJobs.push({
+        offset: chunkOffsets[c],
+        byteLen: chunkByteLen,
+        firstSampleIdx: sampleIdx,
+        sampleCountInChunk: Math.min(countInChunk, sampleCount - sampleIdx),
+        startTicks: currentTicks
+      });
+      sampleIdx += countInChunk;
+      currentTicks += chunkTicks;
+    }
+
+    const BATCH_SIZE = 64;
+    for (let bStart = 0; bStart < chunkJobs.length; bStart += BATCH_SIZE) {
+      const batch = chunkJobs.slice(bStart, bStart + BATCH_SIZE);
+      const buffers = await Promise.all(
+        batch.map(job =>
+          job.byteLen > 0
+            ? file.slice(job.offset, job.offset + job.byteLen).arrayBuffer()
+            : Promise.resolve(new ArrayBuffer(0))
+        )
+      );
+
+      for (let j = 0; j < batch.length; j++) {
+        const job = batch[j];
+        const chunkBuf = buffers[j];
+        const chunkBytes = new Uint8Array(chunkBuf);
+        const chunkView = new DataView(chunkBuf);
+
+        let byteOff = 0;
+        let tickCursor = job.startTicks;
+        for (let s = 0; s < job.sampleCountInChunk; s++) {
+          const sIdx = job.firstSampleIdx + s;
+          const sSize = sampleSizes[sIdx];
+          const durTicks = sampleDurations[sIdx] ?? 0;
+          const startSec = Math.max(0, tickCursor / timescale + editListOffsetSec);
+          const endSec = Math.max(startSec, (tickCursor + durTicks) / timescale + editListOffsetSec);
+
+          if (sSize > 2 && byteOff + sSize <= chunkBytes.length) {
+            if (isTx3g) {
+              const textLen = chunkView.getUint16(byteOff);
+              if (textLen > 0 && byteOff + 2 + textLen <= byteOff + sSize) {
+                const rawText = decoder.decode(chunkBytes.subarray(byteOff + 2, byteOff + 2 + textLen));
+                const clean = sanitizeSubtitleCueText(rawText);
+                if (clean && endSec > startSec) {
+                  cues.push({ start: startSec, end: endSec, text: clean });
+                }
+              }
+            } else if (isWvtt) {
+              const sampleBoxes = scanMp4Boxes(chunkView, byteOff, byteOff + sSize);
+              for (const b of sampleBoxes) {
+                if (b.type === 'vttc') {
+                  const subBoxes = scanMp4Boxes(chunkView, b.start, b.end);
+                  const payl = subBoxes.find(sb => sb.type === 'payl');
+                  if (payl) {
+                    const rawText = decoder.decode(chunkBytes.subarray(payl.start, payl.end));
+                    const clean = sanitizeSubtitleCueText(rawText);
+                    if (clean && endSec > startSec) {
+                      cues.push({ start: startSec, end: endSec, text: clean });
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          byteOff += sSize;
+          tickCursor += durTicks;
+        }
+      }
+    }
+
+    if (cues.length === 0) return null;
+    return emitSortedVtt(cues);
+  } catch (err) {
+    console.warn('[MediaMetadata] Fast MP4 subtitle extraction failed, will fall back to FFmpeg:', err);
+    return null;
+  }
 }
 
 // ==========================================
@@ -1525,16 +2224,60 @@ function parseMp4FullTracks(buffer: ArrayBuffer): {
         const langPos = ver === 0 ? mdhd.start + 20 : mdhd.start + 28;
         if (langPos + 2 <= mdhd.end) langCode = decodeMp4LanguageCode(view.getUint16(langPos));
       }
+
+      // Inspect stsd sample entry fourcc to distinguish TX3G / WebVTT / VobSub bitmap
+      let subFourcc = '';
+      const minf = mdiaChildren.find(b => b.type === 'minf');
+      if (minf) {
+        const stbl = scanMp4Boxes(view, minf.start, minf.end).find(b => b.type === 'stbl');
+        if (stbl) {
+          const stsd = scanMp4Boxes(view, stbl.start, stbl.end).find(b => b.type === 'stsd');
+          if (stsd && stsd.start + 16 <= stsd.end) {
+            for (let i = 0; i < 4; i++) subFourcc += String.fromCharCode(view.getUint8(stsd.start + 12 + i));
+          }
+        }
+      }
+
+      // Read optional track name from udta -> name / titl
+      let trackTitle = '';
+      const udta = trakChildren.find(b => b.type === 'udta');
+      if (udta) {
+        const nameBox = scanMp4Boxes(view, udta.start, udta.end).find(b => b.type === 'name' || b.type === 'titl');
+        if (nameBox) {
+          for (let i = nameBox.start; i < nameBox.end; i++) {
+            const ch = view.getUint8(i);
+            if (ch >= 32 && ch <= 126) trackTitle += String.fromCharCode(ch);
+          }
+          trackTitle = trackTitle.trim();
+        }
+      }
+
+      const lowerFourcc = subFourcc.toLowerCase();
+      const isBitmapSub = lowerFourcc === 'mp4s' || lowerFourcc === 'subp';
+      const readableCodec =
+        lowerFourcc === 'wvtt' ? 'WebVTT'
+          : isBitmapSub ? 'VobSub (Bitmap)'
+            : lowerFourcc === 'stpp' ? 'TTML'
+              : 'TX3G / Text';
+
       const langName = resolveLanguageName(langCode);
+      const currentIdx = subIdx++;
+      const baseLabel = trackTitle
+        ? (langCode !== 'und' && !trackTitle.toLowerCase().includes(langName.toLowerCase())
+            ? `${langName} — ${trackTitle}`
+            : trackTitle)
+        : (langCode !== 'und' ? langName : `Subtitle Track ${currentIdx + 1}`);
+
       subtitleTracks.push({
         id: `embedded_sub_${trackId}`,
         trackId,
-        streamIndex: subIdx++,
-        label: langCode !== 'und' ? `${langName} (Embedded)` : `Subtitle Track ${subIdx}`,
+        streamIndex: currentIdx,
+        label: `${baseLabel} (${readableCodec})`,
         language: langName,
         languageCode: langCode !== 'und' ? langCode : undefined,
-        codec: 'mov_text / TX3G',
-        textBased: true
+        codec: readableCodec,
+        textBased: !isBitmapSub,
+        isDefault: currentIdx === 0
       });
     }
   }
@@ -1583,6 +2326,8 @@ function parseMatroskaFullTracks(buffer: ArrayBuffer): {
           let trackName = '';
           let language = 'und';
           let codecId = '';
+          let flagDefault = true; // Matroska spec default is 1 (true)
+          let flagForced = false; // Matroska spec default is 0 (false)
           let width: number | undefined;
           let height: number | undefined;
 
@@ -1594,9 +2339,17 @@ function parseMatroskaFullTracks(buffer: ArrayBuffer): {
             const valStart = p + childEl.length + childSize.length;
 
             if (childEl.id === 0xD7 && childSize.value > 0) {
-              trackNumber = bytes[valStart];
+              let tn = 0;
+              for (let k = 0; k < childSize.value && valStart + k < bytes.length; k++) {
+                tn = tn * 256 + bytes[valStart + k];
+              }
+              trackNumber = tn;
             } else if (childEl.id === 0x83 && childSize.value > 0) {
               trackType = bytes[valStart];
+            } else if (childEl.id === 0x88 && childSize.value > 0) {
+              flagDefault = bytes[valStart + childSize.value - 1] !== 0;
+            } else if (childEl.id === 0x55AA && childSize.value > 0) {
+              flagForced = bytes[valStart + childSize.value - 1] !== 0;
             } else if (childEl.id === 0x536E) {
               trackName = new TextDecoder().decode(bytes.slice(valStart, valStart + childSize.value)).trim();
             } else if (childEl.id === 0x22B59C || childEl.id === 0x22B59D) {
@@ -1649,8 +2402,8 @@ function parseMatroskaFullTracks(buffer: ArrayBuffer): {
               height,
               browserSupported: isVideoCodecSupportedByBrowser(readable)
             });
-          } else if (trackType === 17) {
-            // Subtitle track (TrackType === 0x11 = 17)
+          } else if (trackType === 17 || (trackType === 32 && codecId.toUpperCase().includes('WEBVTT'))) {
+            // Subtitle track (TrackType === 0x11 = 17, or WebM D_WEBVTT metadata trackType 0x20 = 32)
             const upperSub = codecId.toUpperCase();
             const isBitmap = upperSub.includes('PGS') || upperSub.includes('VOBSUB') || upperSub.includes('DVBSUB');
             const isText = !isBitmap && (
@@ -1661,9 +2414,10 @@ function parseMatroskaFullTracks(buffer: ArrayBuffer): {
               upperSub.includes('TEXT') ||
               upperSub.includes('SUBT') ||
               upperSub.includes('SRT') ||
-              upperSub.includes('USF')
+              upperSub.includes('USF') ||
+              upperSub.includes('ASCII')
             );
-            let readableSub = codecId.replace(/^S_/, '');
+            let readableSub = codecId.replace(/^[SD]_/, '');
             if (upperSub.includes('UTF8') || upperSub.includes('SUBT')) readableSub = 'SRT / Text';
             else if (upperSub.includes('ASS')) readableSub = 'ASS';
             else if (upperSub.includes('SSA')) readableSub = 'SSA';
@@ -1672,11 +2426,12 @@ function parseMatroskaFullTracks(buffer: ArrayBuffer): {
             else if (upperSub.includes('VOBSUB')) readableSub = 'VobSub (Bitmap)';
 
             const langName = resolveLanguageName(language);
+            const forcedTag = flagForced && !trackName.toLowerCase().includes('forced') ? ' [Forced]' : '';
             const label = trackName
               ? (language !== 'und' && !trackName.toLowerCase().includes(langName.toLowerCase())
-                  ? `${langName} — ${trackName} [${readableSub}]`
-                  : `${trackName} [${readableSub}]`)
-              : (language !== 'und' ? `${langName} (${readableSub})` : `Embedded Subtitle ${subStreamIdx + 1} (${readableSub})`);
+                  ? `${langName} — ${trackName}${forcedTag} (${readableSub})`
+                  : `${trackName}${forcedTag} (${readableSub})`)
+              : (language !== 'und' ? `${langName}${forcedTag} (${readableSub})` : `Embedded Subtitle ${subStreamIdx + 1}${forcedTag} (${readableSub})`);
 
             subtitleTracks.push({
               id: `embedded_sub_${trackNumber}`,
@@ -1686,7 +2441,9 @@ function parseMatroskaFullTracks(buffer: ArrayBuffer): {
               language: langName,
               languageCode: language !== 'und' ? language : undefined,
               codec: readableSub,
-              textBased: isText
+              textBased: isText,
+              isDefault: flagDefault,
+              isForced: flagForced
             });
           }
           pos = entryEnd;

@@ -160,6 +160,13 @@ export function openSecondScreenCastWindow(
   castVideo.srcObject = stream;
   popup.document.body.appendChild(castVideo);
 
+  // Clean subtitle overlay for Second-Screen / TV casting
+  const subtitleOverlay = popup.document.createElement('div');
+  subtitleOverlay.id = 'orbit-cast-subtitle-overlay';
+  subtitleOverlay.style.cssText =
+    'position:fixed;left:50%;bottom:42px;transform:translateX(-50%);max-width:86vw;display:none;flex-direction:column;align-items:center;gap:6px;pointer-events:none;z-index:8;text-align:center;';
+  popup.document.body.appendChild(subtitleOverlay);
+
   // Subtle floating fullscreen hint bar (auto-fades on idle)
   const overlay = popup.document.createElement('div');
   overlay.style.cssText =
@@ -206,6 +213,34 @@ export function openSecondScreenCastWindow(
   });
 
   return popup;
+}
+
+/**
+ * Mirrors active subtitle cue lines onto an open Second-Screen / TV Cast window.
+ */
+export function updateSecondScreenSubtitle(win: Window | null, lines: string[]): void {
+  if (!win || win.closed) return;
+  try {
+    const container = win.document.getElementById('orbit-cast-subtitle-overlay');
+    if (!container) return;
+    container.textContent = '';
+    if (!lines || lines.length === 0) {
+      container.style.display = 'none';
+      return;
+    }
+    container.style.display = 'flex';
+    for (const line of lines) {
+      const clean = line.replace(/<\/?(?:i|b|u)>/gi, '').trim();
+      if (!clean) continue;
+      const pill = win.document.createElement('div');
+      pill.textContent = clean;
+      pill.style.cssText =
+        'background:rgba(8,10,16,0.82);color:#ffffff;padding:6px 14px;border-radius:6px;font-size:clamp(18px,2.4vw,32px);line-height:1.4;font-weight:500;text-shadow:0 2px 4px rgba(0,0,0,0.95);white-space:pre-wrap;box-shadow:0 4px 16px rgba(0,0,0,0.45);';
+      container.appendChild(pill);
+    }
+  } catch {
+    // ignore cross-window cleanup races
+  }
 }
 
 /**

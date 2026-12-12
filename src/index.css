@@ -302,16 +302,27 @@ input[type="range"].vp-speed-slider:focus {
   animation: pulseBorder 2.5s infinite;
 }
 
-/* Closed Captions / Subtitles Styling */
+/* Closed Captions / Subtitles Styling (native PiP cues + custom stage overlay) */
 video::cue {
-  background-color: rgba(0, 0, 0, 0.78);
+  background-color: rgba(8, 10, 16, 0.82);
   color: #ffffff;
   font-family: 'Outfit', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
   font-size: 1.15rem;
   line-height: 1.4;
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.9);
-  padding: 4px 10px;
-  border-radius: 4px;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.95);
+}
+
+.vp-subtitle-overlay {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.vp-subtitle-cue em {
+  font-style: italic;
+}
+
+.vp-subtitle-cue strong {
+  font-weight: 700;
 }
 
 /* ============================================================
