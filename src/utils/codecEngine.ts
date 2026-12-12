@@ -13,7 +13,6 @@
  */
 
 import { FFmpeg, FFFSType } from '@ffmpeg/ffmpeg';
-import { toBlobURL } from '@ffmpeg/util';
 import { convertSubtitleToVtt, decodeSubtitleBuffer } from './mediaMetadata';
 
 export interface CodecJobProgress {
@@ -29,16 +28,34 @@ const CORE_CDN_SOURCES = [
   'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/esm',
   'https://unpkg.com/@ffmpeg/core@0.12.10/dist/esm',
 ];
+const CORE_CACHE_NAME = 'orbit-ffmpeg-core-v0.12.10';
+const CORE_JS_CACHE_KEY = 'https://orbit-local-cache/ffmpeg-core/0.12.10/ffmpeg-core.js';
+const CORE_WASM_CACHE_KEY = 'https://orbit-local-cache/ffmpeg-core/0.12.10/ffmpeg-core.wasm';
 
 let ffmpegInstance: FFmpeg | null = null;
 let loadPromise: Promise<FFmpeg> | null = null;
 let cachedCoreUrlsPromise: Promise<{ coreURL: string; wasmURL: string }> | null = null;
+let standbyWorkerPromise: Promise<FFmpeg> | null = null;
 let isBusy = false;
 let jobCounter = 0;
 
+async function fetchPairFromBaseUrl(
+  baseUrl: string
+): Promise<{ jsResp: Response; wasmResp: Response }> {
+  const [jsResp, wasmResp] = await Promise.all([
+    fetch(`${baseUrl}/ffmpeg-core.js`, { mode: 'cors' }),
+    fetch(`${baseUrl}/ffmpeg-core.wasm`, { mode: 'cors' }),
+  ]);
+  if (!jsResp.ok || !wasmResp.ok) {
+    throw new Error(`HTTP ${jsResp.status}/${wasmResp.status} from ${baseUrl}`);
+  }
+  return { jsResp, wasmResp };
+}
+
 /**
- * Fetches and caches the FFmpeg WASM core & JS blobs once per browser session
- * so both one-shot jobs and real-time StreamingAudioBridge workers start cleanly.
+ * Fetches and persists the FFmpeg WASM core & JS blobs in browser CacheStorage
+ * (for instant ~20ms offline startups on repeat sessions), racing CDN mirrors in
+ * parallel on initial cold cache miss.
  */
 async function getFFmpegCoreBlobUrls(
   onProgress?: (p: CodecJobProgress) => void
@@ -48,33 +65,140 @@ async function getFFmpegCoreBlobUrls(
   }
 
   cachedCoreUrlsPromise = (async () => {
-    let lastError: unknown = null;
-    for (const baseUrl of CORE_CDN_SOURCES) {
-      try {
-        onProgress?.({
-          stage: 'loading-core',
-          progress: 25,
-          message: 'Loading Universal Codec Core...',
-          detail: 'Preparing E-AC-3 / AC-3 / DTS / TrueHD / H.265 / DivX decoders in WebAssembly',
-        });
-
-        const [coreURL, wasmURL] = await Promise.all([
-          toBlobURL(`${baseUrl}/ffmpeg-core.js`, 'text/javascript'),
-          toBlobURL(`${baseUrl}/ffmpeg-core.wasm`, 'application/wasm'),
-        ]);
-        return { coreURL, wasmURL };
-      } catch (err) {
-        lastError = err;
-        console.warn(`[CodecEngine] Failed loading FFmpeg core from ${baseUrl}:`, err);
+    try {
+      // 1. Fast path: persistent browser CacheStorage (0 network latency, works offline!)
+      if (typeof caches !== 'undefined') {
+        try {
+          const cache = await caches.open(CORE_CACHE_NAME);
+          const [cachedJs, cachedWasm] = await Promise.all([
+            cache.match(CORE_JS_CACHE_KEY),
+            cache.match(CORE_WASM_CACHE_KEY),
+          ]);
+          if (cachedJs && cachedWasm) {
+            onProgress?.({
+              stage: 'loading-core',
+              progress: 55,
+              message: 'Loading cached Codec Core...',
+              detail: 'Instant offline startup from local browser cache',
+            });
+            const [jsBlob, wasmBlob] = await Promise.all([
+              cachedJs.blob(),
+              cachedWasm.blob(),
+            ]);
+            if (jsBlob.size > 1000 && wasmBlob.size > 1000000) {
+              return {
+                coreURL: URL.createObjectURL(jsBlob),
+                wasmURL: URL.createObjectURL(wasmBlob),
+              };
+            }
+          }
+        } catch (cacheErr) {
+          console.warn('[CodecEngine] CacheStorage lookup skipped:', cacheErr);
+        }
       }
+
+      // 2. Cold cache miss: race all CDN mirrors in parallel and persist to CacheStorage
+      onProgress?.({
+        stage: 'loading-core',
+        progress: 25,
+        message: 'Loading Universal Codec Core...',
+        detail: 'Preparing E-AC-3 / AC-3 / DTS / TrueHD / H.265 / DivX decoders in WebAssembly',
+      });
+
+      const { jsResp, wasmResp } = await Promise.any(
+        CORE_CDN_SOURCES.map((baseUrl) => fetchPairFromBaseUrl(baseUrl))
+      );
+
+      const [jsBuf, wasmBuf] = await Promise.all([
+        jsResp.arrayBuffer(),
+        wasmResp.arrayBuffer(),
+      ]);
+
+      const jsBlob = new Blob([jsBuf], { type: 'text/javascript' });
+      const wasmBlob = new Blob([wasmBuf], { type: 'application/wasm' });
+
+      if (typeof caches !== 'undefined') {
+        caches
+          .open(CORE_CACHE_NAME)
+          .then((cache) =>
+            Promise.all([
+              cache.put(
+                CORE_JS_CACHE_KEY,
+                new Response(jsBlob, { headers: { 'Content-Type': 'text/javascript' } })
+              ),
+              cache.put(
+                CORE_WASM_CACHE_KEY,
+                new Response(wasmBlob, { headers: { 'Content-Type': 'application/wasm' } })
+              ),
+            ])
+          )
+          .catch(() => {});
+      }
+
+      return {
+        coreURL: URL.createObjectURL(jsBlob),
+        wasmURL: URL.createObjectURL(wasmBlob),
+      };
+    } catch (err) {
+      cachedCoreUrlsPromise = null;
+      throw new Error(
+        `Could not load Universal Codec Engine (FFmpeg WASM). Check internet connection for initial core cache. (${String(err)})`,
+        { cause: err }
+      );
     }
-    cachedCoreUrlsPromise = null;
-    throw new Error(
-      `Could not load Universal Codec Engine (FFmpeg WASM). Check internet connection for initial core cache. (${String(lastError)})`
-    );
   })();
 
   return cachedCoreUrlsPromise;
+}
+
+function warmStandbyWorker(): Promise<FFmpeg> | null {
+  if (typeof Worker === 'undefined') return null;
+  if (standbyWorkerPromise) return standbyWorkerPromise;
+
+  const task = (async () => {
+    const { coreURL, wasmURL } = await getFFmpegCoreBlobUrls();
+    const worker = new FFmpeg();
+    await loadFFmpegWithTimeout(worker, coreURL, wasmURL, 25000);
+    return worker;
+  })();
+
+  task.catch(() => {
+    if (standbyWorkerPromise === task) {
+      standbyWorkerPromise = null;
+    }
+  });
+
+  standbyWorkerPromise = task;
+  return task;
+}
+
+async function claimPrewarmedFFmpegWorker(): Promise<FFmpeg | null> {
+  const pending = standbyWorkerPromise;
+  if (!pending) return null;
+  standbyWorkerPromise = null;
+  try {
+    const worker = await pending;
+    if (worker.loaded) {
+      return worker;
+    }
+  } catch {
+    // Ignore warmup failure; caller will spawn a fresh worker
+  }
+  return null;
+}
+
+/**
+ * Non-blocking background pre-warmer so the FFmpeg WASM core & standby WebAssembly
+ * worker are already compiled and ready in memory before playback starts.
+ */
+export function prewarmFFmpegCore(warmWorker: boolean = true): void {
+  getFFmpegCoreBlobUrls()
+    .then(() => {
+      if (warmWorker) {
+        warmStandbyWorker();
+      }
+    })
+    .catch(() => {});
 }
 
 async function loadFFmpegWithTimeout(
@@ -118,6 +242,17 @@ export async function ensureFFmpegLoaded(
   }
 
   loadPromise = (async () => {
+    const prewarmed = await claimPrewarmedFFmpegWorker();
+    if (prewarmed) {
+      ffmpegInstance = prewarmed;
+      onProgress?.({
+        stage: 'loading-core',
+        progress: 100,
+        message: 'Universal Codec Engine Ready',
+      });
+      return prewarmed;
+    }
+
     onProgress?.({
       stage: 'loading-core',
       progress: 5,
@@ -156,6 +291,7 @@ export async function ensureFFmpegLoaded(
  * Cancels any currently running codec job by terminating the FFmpeg worker cleanly.
  */
 export function cancelActiveCodecJob(): void {
+  loadPromise = null;
   if (ffmpegInstance) {
     try {
       ffmpegInstance.terminate();
@@ -163,9 +299,39 @@ export function cancelActiveCodecJob(): void {
       // ignore
     }
     ffmpegInstance = null;
-    loadPromise = null;
-    isBusy = false;
   }
+  isBusy = false;
+}
+
+function resetDeadFFmpegInstance(instance: FFmpeg | null): void {
+  if (!instance) return;
+  try {
+    instance.terminate();
+  } catch {
+    // ignore
+  }
+  if (ffmpegInstance === instance) {
+    ffmpegInstance = null;
+    loadPromise = null;
+  }
+}
+
+function formatCodecError(err: unknown, fallback: string, logs?: string[]): string {
+  const raw =
+    err instanceof Error
+      ? err.message
+      : typeof err === 'string'
+        ? err
+        : err && typeof err === 'object' && 'errno' in err
+          ? `FS error (${String((err as { errno: unknown }).errno)})`
+          : '';
+  const tailLog = logs && logs.length > 0 ? logs.slice(-2).join(' | ') : '';
+  const combined = raw.trim() || tailLog.trim();
+  if (!combined) return fallback;
+  if (/out of bounds|oom|memory|aborted/i.test(combined)) {
+    return 'File exceeds browser WebAssembly memory limit during conversion. Try Chrome/Edge hardware playback or a smaller clip.';
+  }
+  return combined.length > 180 ? `${combined.slice(0, 177)}...` : combined;
 }
 
 export function isCodecEngineBusy(): boolean {
@@ -213,7 +379,8 @@ async function mountInputFile(
 
     if (file.size > 750 * 1024 * 1024) {
       throw new Error(
-        'File exceeds browser in-memory buffer limit (750 MB) without WORKERFS support.'
+        'File exceeds browser in-memory buffer limit (750 MB) without WORKERFS support.',
+        { cause: mountErr }
       );
     }
 
@@ -242,26 +409,72 @@ function fileDataToBlobUrl(data: Uint8Array | string, mimeType: string): string 
     const blob = new Blob([data], { type: mimeType });
     return URL.createObjectURL(blob);
   }
-  // Ensure an owned ArrayBuffer for strict TypeScript BlobPart compatibility
+  // Reuse transferred ArrayBuffer zero-copy when aligned cleanly (halves peak RAM on large remuxes)
+  if (
+    data.byteOffset === 0 &&
+    data.byteLength === data.buffer.byteLength &&
+    data.buffer instanceof ArrayBuffer
+  ) {
+    return URL.createObjectURL(new Blob([data.buffer], { type: mimeType }));
+  }
   const copy = new Uint8Array(data.byteLength);
   copy.set(data);
-  const blob = new Blob([copy.buffer], { type: mimeType });
-  return URL.createObjectURL(blob);
+  return URL.createObjectURL(new Blob([copy.buffer], { type: mimeType }));
+}
+
+function resolveLosslessAudioCopyTarget(
+  codecHint?: string,
+  channels?: number
+): { ext: string; mimeType: string; extraFlags: string[]; isAac?: boolean } | null {
+  const upper = (codecHint || '').toUpperCase();
+  const probeAudio = typeof document !== 'undefined' ? document.createElement('audio') : null;
+  const isMultiChannel = typeof channels === 'number' && channels > 2;
+
+  if (upper.includes('AAC')) {
+    return { ext: 'm4a', mimeType: 'audio/mp4', extraFlags: ['-movflags', '+faststart'], isAac: true };
+  }
+  if (upper.includes('MP3') || upper.includes('MPEG/L3')) {
+    if (!probeAudio || probeAudio.canPlayType('audio/mpeg') !== '') {
+      return { ext: 'mp3', mimeType: 'audio/mpeg', extraFlags: ['-f', 'mp3'] };
+    }
+  }
+  // Multi-channel surround Opus/Vorbis/FLAC (>2ch) frequently fails or plays silently in browser <audio>
+  // via WebM/FLAC copy; let StreamingAudioBridge cleanly decode & downmix to stereo AAC-LC!
+  if (upper.includes('OPUS') && !isMultiChannel) {
+    if (!probeAudio || probeAudio.canPlayType('audio/webm; codecs="opus"') !== '') {
+      return { ext: 'webm', mimeType: 'audio/webm', extraFlags: ['-f', 'webm'] };
+    }
+  }
+  if (upper.includes('VORBIS') && !isMultiChannel) {
+    if (!probeAudio || probeAudio.canPlayType('audio/webm; codecs="vorbis"') !== '') {
+      return { ext: 'webm', mimeType: 'audio/webm', extraFlags: ['-f', 'webm'] };
+    }
+  }
+  if (upper.includes('FLAC') && !isMultiChannel) {
+    if (!probeAudio || probeAudio.canPlayType('audio/flac') !== '') {
+      return { ext: 'flac', mimeType: 'audio/flac', extraFlags: ['-f', 'flac'] };
+    }
+  }
+  return null;
+}
+
+export function canStreamCopyAudioCodec(codecHint?: string, channels?: number): boolean {
+  return resolveLosslessAudioCopyTarget(codecHint, channels) !== null;
 }
 
 /**
  * Extracts and decodes ANY embedded audio track (AC-3, E-AC-3, DTS, TrueHD, WMA, Opus, FLAC, Vorbis, PCM, MP2, MP3, AAC)
  * from ANY container (MKV, MP4, AVI, TS, MOV, FLV, WMV, VOB) into a universally playable browser Audio Blob URL.
  *
- * Ideal for:
- *  1. Fixing silent MKV/MP4 playback (AC-3 / DTS / TrueHD audio) while keeping hardware video decoding!
- *  2. Switching between multiple embedded audio languages in MKV, AVI, TS, MOV, and MP4!
+ * Uses zero-reencode stream copy (`-c:a copy`) for browser-native codecs (AAC, MP3, Opus, Vorbis, FLAC)
+ * for 50x–200x faster extraction, falling back to AAC transcode for surround/exotic codecs.
  */
 export async function extractUniversalAudioTrack(
   file: File,
   audioStreamIndex: number,
   codecHint?: string,
-  onProgress?: (p: CodecJobProgress) => void
+  onProgress?: (p: CodecJobProgress) => void,
+  options?: { copyOnly?: boolean; channels?: number }
 ): Promise<string> {
   if (isBusy) {
     cancelActiveCodecJob();
@@ -270,6 +483,8 @@ export async function extractUniversalAudioTrack(
   const currentJobId = ++jobCounter;
 
   let cleanupInput: (() => Promise<void>) | null = null;
+  const copyTarget = resolveLosslessAudioCopyTarget(codecHint, options?.channels);
+  const copyOutputPath = copyTarget ? `/audio_copy_${currentJobId}.${copyTarget.ext}` : null;
   const outputPath = `/audio_out_${currentJobId}.m4a`;
   let ffmpeg: FFmpeg | null = null;
 
@@ -297,46 +512,74 @@ export async function extractUniversalAudioTrack(
 
     ffmpeg.on('progress', progressHandler);
 
-    const upperCodec = (codecHint || '').toUpperCase();
-    const canStreamCopyAac = upperCodec === 'AAC';
-
     let exitCode = 1;
-    if (canStreamCopyAac) {
+    if (copyTarget && copyOutputPath) {
       onProgress?.({
         stage: 'processing',
-        progress: 10,
-        message: `Fast-extracting AAC audio track #${audioStreamIndex + 1}...`,
-        detail: 'Stream-copy mode (lossless)',
+        progress: 15,
+        message: `Fast-extracting ${codecHint || 'native'} audio track #${audioStreamIndex + 1}...`,
+        detail: 'Lossless zero-reencode stream copy',
       });
       exitCode = await ffmpeg.exec([
         '-i', mounted.inputPath,
         '-map', `0:a:${audioStreamIndex}`,
-        '-vn', '-sn',
+        '-vn', '-sn', '-dn',
         '-c:a', 'copy',
-        '-movflags', '+faststart',
-        outputPath,
+        ...copyTarget.extraFlags,
+        copyOutputPath,
       ]);
+      // ADTS AAC in MPEG-TS / FLV requires aac_adtstoasc bitstream filter when copying to M4A
+      if (exitCode !== 0 && copyTarget.isAac) {
+        try {
+          await ffmpeg.deleteFile(copyOutputPath);
+        } catch {
+          // ignore
+        }
+        exitCode = await ffmpeg.exec([
+          '-i', mounted.inputPath,
+          '-map', `0:a:${audioStreamIndex}`,
+          '-vn', '-sn', '-dn',
+          '-c:a', 'copy',
+          '-bsf:a', 'aac_adtstoasc',
+          ...copyTarget.extraFlags,
+          copyOutputPath,
+        ]);
+      }
+      if (exitCode === 0) {
+        onProgress?.({
+          stage: 'finalizing',
+          progress: 99,
+          message: 'Preparing synchronized audio stream...',
+        });
+        const data = await ffmpeg.readFile(copyOutputPath);
+        return fileDataToBlobUrl(data, copyTarget.mimeType);
+      }
+      if (options?.copyOnly) {
+        throw new Error(`Lossless audio stream copy unavailable for track #${audioStreamIndex + 1} (${codecHint || 'unknown'})`);
+      }
     }
 
-    if (exitCode !== 0) {
-      onProgress?.({
-        stage: 'processing',
-        progress: 5,
-        message: `Decoding ${codecHint || 'audio'} track #${audioStreamIndex + 1} to AAC...`,
-        detail: 'Universal Audio Codec Bridge (AC-3 / E-AC-3 / DTS / TrueHD / FLAC / Opus / WMA -> AAC)',
-      });
-      exitCode = await ffmpeg.exec([
-        '-i', mounted.inputPath,
-        '-map', `0:a:${audioStreamIndex}`,
-        '-vn', '-sn',
-        '-c:a', 'aac',
-        '-b:a', '192k',
-        '-ac', '2',
-        '-ar', '48000',
-        '-movflags', '+faststart',
-        outputPath,
-      ]);
+    if (options?.copyOnly) {
+      throw new Error(`Audio codec ${codecHint || 'unknown'} requires streaming decode`);
     }
+
+    onProgress?.({
+      stage: 'processing',
+      progress: 5,
+      message: `Decoding ${codecHint || 'audio'} track #${audioStreamIndex + 1} to AAC...`,
+      detail: 'Universal Audio Codec Bridge (AC-3 / E-AC-3 / DTS / TrueHD / FLAC / Opus / WMA -> AAC)',
+    });
+    exitCode = await ffmpeg.exec([
+      '-i', mounted.inputPath,
+      '-map', `0:a:${audioStreamIndex}`,
+      '-vn', '-sn', '-dn',
+      '-c:a', 'aac',
+      '-b:a', '160k',
+      '-ac', '2',
+      '-ar', '48000',
+      '-movflags', '+faststart',
+      outputPath,
+    ]);
 
     if (exitCode !== 0) {
       throw new Error(`FFmpeg failed to extract audio track #${audioStreamIndex + 1} (exit code ${exitCode})`);
@@ -350,9 +593,19 @@ export async function extractUniversalAudioTrack(
 
     const data = await ffmpeg.readFile(outputPath);
     return fileDataToBlobUrl(data, 'audio/mp4');
+  } catch (err) {
+    resetDeadFFmpegInstance(ffmpeg);
+    throw err instanceof Error ? err : new Error(formatCodecError(err, `Failed to extract audio track #${audioStreamIndex + 1}`));
   } finally {
     if (ffmpeg) {
       ffmpeg.off('progress', progressHandler);
+      if (copyOutputPath) {
+        try {
+          await ffmpeg.deleteFile(copyOutputPath);
+        } catch {
+          // ignore
+        }
+      }
       try {
         await ffmpeg.deleteFile(outputPath);
       } catch {
@@ -474,6 +727,9 @@ export async function extractUniversalSubtitleTrack(
     const blob = new Blob([normalizedVtt], { type: 'text/vtt;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     return { url, vttText: normalizedVtt };
+  } catch (err) {
+    resetDeadFFmpegInstance(ffmpeg);
+    throw err instanceof Error ? err : new Error(formatCodecError(err, `Failed to extract subtitle track #${subtitleStreamIndex + 1}`));
   } finally {
     if (ffmpeg) {
       ffmpeg.off('progress', progressHandler);
@@ -529,6 +785,14 @@ export async function remuxOrTranscodeVideo(
     });
   };
 
+  const recentConvLogs: string[] = [];
+  const logHandler = ({ message }: { message: string }) => {
+    if (message && !FFMPEG_BANNER_LINE_RE.test(message.trim())) {
+      recentConvLogs.push(message.trim());
+      if (recentConvLogs.length > 15) recentConvLogs.shift();
+    }
+  };
+
   try {
     ffmpeg = await ensureFFmpegLoaded(onProgress);
     onProgress?.({
@@ -538,58 +802,78 @@ export async function remuxOrTranscodeVideo(
       detail: 'Streaming directly from local disk',
     });
 
-    const mounted = await mountInputFile(ffmpeg, file, currentJobId);
+    let mounted = await mountInputFile(ffmpeg, file, currentJobId);
     cleanupInput = mounted.cleanup;
 
     ffmpeg.on('progress', progressHandler);
+    ffmpeg.on('log', logHandler);
 
-    const runAttempt = async (mode: RemuxTranscodeMode): Promise<boolean> => {
+    const runAttempt = async (mode: RemuxTranscodeMode, disableAudio = false): Promise<boolean> => {
+      if (!ffmpeg) {
+        ffmpeg = await ensureFFmpegLoaded(onProgress);
+        mounted = await mountInputFile(ffmpeg, file, currentJobId);
+        cleanupInput = mounted.cleanup;
+        ffmpeg.on('progress', progressHandler);
+        ffmpeg.on('log', logHandler);
+      }
+
       try {
-        await ffmpeg!.deleteFile(outputPath);
+        await ffmpeg.deleteFile(outputPath);
       } catch {
         // ignore
       }
 
+      const audioMap = disableAudio ? ['-an'] : ['-map', '0:a:0?'];
       let args: string[];
       if (mode === 'remux-copy') {
         activeModeLabel = 'Fast Stream-Copy Remuxing to MP4';
         args = [
+          '-fflags', '+genpts',
           '-i', mounted.inputPath,
-          '-map', '0:v:0',
-          '-map', '0:a:0?',
+          '-map', '0:V:0',
+          ...audioMap,
+          '-sn', '-dn',
           '-c', 'copy',
-          '-movflags', '+faststart',
+          '-avoid_negative_ts', 'make_zero',
+          '-max_muxing_queue_size', '1024',
           outputPath,
         ];
       } else if (mode === 'remux-audio-aac') {
         activeModeLabel = 'Fast Video Copy + Audio Decode (AAC)';
         args = [
+          '-fflags', '+genpts',
           '-i', mounted.inputPath,
-          '-map', '0:v:0',
-          '-map', '0:a:0?',
+          '-map', '0:V:0',
+          ...audioMap,
+          '-sn', '-dn',
           '-c:v', 'copy',
-          '-c:a', 'aac',
-          '-b:a', '192k',
-          '-ac', '2',
-          '-ar', '48000',
-          '-movflags', '+faststart',
+          ...(disableAudio
+            ? []
+            : ['-af', 'aresample=async=1:first_pts=0', '-c:a', 'aac', '-b:a', '160k', '-ac', '2', '-ar', '48000']),
+          '-avoid_negative_ts', 'make_zero',
+          '-max_muxing_queue_size', '1024',
           outputPath,
         ];
       } else {
-        activeModeLabel = 'Universal Video & Audio Transcoding (H.264 + AAC)';
+        activeModeLabel = disableAudio
+          ? 'Universal Video Decode (H.264)'
+          : 'Universal Video & Audio Transcoding (H.264 + AAC)';
         args = [
+          '-fflags', '+genpts',
           '-i', mounted.inputPath,
-          '-map', '0:v:0',
-          '-map', '0:a:0?',
+          '-map', '0:V:0',
+          ...audioMap,
+          '-sn', '-dn',
+          '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2',
           '-c:v', 'libx264',
           '-preset', 'ultrafast',
           '-crf', '23',
           '-pix_fmt', 'yuv420p',
-          '-c:a', 'aac',
-          '-b:a', '192k',
-          '-ac', '2',
-          '-ar', '48000',
-          '-movflags', '+faststart',
+          ...(disableAudio
+            ? []
+            : ['-af', 'aresample=async=1:first_pts=0', '-c:a', 'aac', '-b:a', '160k', '-ac', '2', '-ar', '48000']),
+          '-avoid_negative_ts', 'make_zero',
+          '-max_muxing_queue_size', '1024',
           outputPath,
         ];
       }
@@ -603,29 +887,63 @@ export async function remuxOrTranscodeVideo(
           : 'Preserving original video stream at maximum speed',
       });
 
-      const code = await ffmpeg!.exec(args);
-      return code === 0;
+      try {
+        const code = await ffmpeg.exec(args);
+        if (code === 0) return true;
+        if (recentConvLogs.some(l => /Stream map '0:V:0' matches no streams/i.test(l))) {
+          const fallbackArgs = args.map(a => (a === '0:V:0' ? '0:v:0' : a));
+          const retryCode = await ffmpeg.exec(fallbackArgs);
+          return retryCode === 0;
+        }
+        return false;
+      } catch (execErr) {
+        console.warn(`[CodecEngine] ${mode}${disableAudio ? ' (video-only)' : ''} worker error:`, execErr);
+        ffmpeg.off('progress', progressHandler);
+        ffmpeg.off('log', logHandler);
+        cleanupInput = null;
+        resetDeadFFmpegInstance(ffmpeg);
+        ffmpeg = null;
+        return false;
+      }
     };
 
     // Progressive fallback ladder: always try fastest lossless mode first!
-    const ladder: RemuxTranscodeMode[] =
+    const ladder: Array<{ mode: RemuxTranscodeMode; disableAudio?: boolean }> =
       preferredMode === 'remux-copy'
-        ? ['remux-copy', 'remux-audio-aac', 'full-transcode']
+        ? [
+            { mode: 'remux-copy' },
+            { mode: 'remux-audio-aac' },
+            { mode: 'full-transcode' },
+            { mode: 'full-transcode', disableAudio: true },
+          ]
         : preferredMode === 'remux-audio-aac'
-          ? ['remux-audio-aac', 'full-transcode']
-          : ['full-transcode'];
+          ? [
+              { mode: 'remux-audio-aac' },
+              { mode: 'full-transcode' },
+              { mode: 'full-transcode', disableAudio: true },
+            ]
+          : [
+              { mode: 'full-transcode' },
+              { mode: 'full-transcode', disableAudio: true },
+            ];
 
     let succeededMode: RemuxTranscodeMode | null = null;
-    for (const mode of ladder) {
-      const ok = await runAttempt(mode);
+    for (const step of ladder) {
+      const ok = await runAttempt(step.mode, step.disableAudio);
       if (ok) {
-        succeededMode = mode;
+        succeededMode = step.mode;
         break;
       }
     }
 
-    if (!succeededMode) {
-      throw new Error('Universal Codec Engine could not decode this media file.');
+    if (!succeededMode || !ffmpeg) {
+      throw new Error(
+        formatCodecError(
+          null,
+          'Universal Codec Engine could not decode this media file.',
+          recentConvLogs
+        )
+      );
     }
 
     onProgress?.({
@@ -637,9 +955,15 @@ export async function remuxOrTranscodeVideo(
     const data = await ffmpeg.readFile(outputPath);
     const url = fileDataToBlobUrl(data, 'video/mp4');
     return { url, appliedMode: succeededMode };
+  } catch (err) {
+    resetDeadFFmpegInstance(ffmpeg);
+    throw err instanceof Error
+      ? err
+      : new Error(formatCodecError(err, 'Universal Codec Engine encountered an error decoding this file.', recentConvLogs));
   } finally {
     if (ffmpeg) {
       ffmpeg.off('progress', progressHandler);
+      ffmpeg.off('log', logHandler);
       try {
         await ffmpeg.deleteFile(outputPath);
       } catch {
@@ -661,6 +985,25 @@ export async function transcodeUniversalAudioFile(
   file: File,
   onProgress?: (p: CodecJobProgress) => void
 ): Promise<string> {
+  const ext = file.name.split('.').pop()?.toLowerCase() || '';
+
+  // Fast path: if audio is inside a container (e.g. .mka / .mp4 / .m4a / .webm) and holds a
+  // browser-native codec (AAC, MP3, Opus, Vorbis, FLAC), extract via zero-reencode stream copy (~10x-50x faster).
+  if (['mka', 'mkv', 'mp4', 'm4a', 'mov', 'webm', 'ogg', 'oga'].includes(ext)) {
+    try {
+      const { inspectMediaContainer } = await import('./mediaMetadata');
+      const info = await inspectMediaContainer(file);
+      const primaryAudio = info.audioTracks[0];
+      if (primaryAudio && canStreamCopyAudioCodec(primaryAudio.codec)) {
+        return await extractUniversalAudioTrack(file, 0, primaryAudio.codec, onProgress, {
+          copyOnly: true,
+        });
+      }
+    } catch {
+      // Fall through to full universal audio decode
+    }
+  }
+
   if (isBusy) {
     cancelActiveCodecJob();
   }
@@ -690,9 +1033,9 @@ export async function transcodeUniversalAudioFile(
 
     const exitCode = await ffmpeg.exec([
       '-i', mounted.inputPath,
-      '-vn',
+      '-vn', '-sn', '-dn',
       '-c:a', 'aac',
-      '-b:a', '256k',
+      '-b:a', '192k',
       '-ac', '2',
       '-ar', '48000',
       '-movflags', '+faststart',
@@ -705,6 +1048,9 @@ export async function transcodeUniversalAudioFile(
 
     const data = await ffmpeg.readFile(outputPath);
     return fileDataToBlobUrl(data, 'audio/mp4');
+  } catch (err) {
+    resetDeadFFmpegInstance(ffmpeg);
+    throw err instanceof Error ? err : new Error(formatCodecError(err, `Failed to decode audio file ${file.name}`));
   } finally {
     if (ffmpeg) {
       ffmpeg.off('progress', progressHandler);
@@ -744,9 +1090,10 @@ export interface StreamingAudioBridgeOptions {
   onChunkReady?: (chunkStartSec: number, chunkEndSec: number) => void;
 }
 
-const STREAM_CHUNK_SEC = 25;
-const STREAM_PREFETCH_CHUNKS = 3; // Buffer 75s ahead of playhead
-const WORKER_RECYCLE_AFTER_CHUNKS = 16; // Proactively recycle WASM worker every ~6.5 min of decoded audio to prevent Emscripten heap leaks
+const STREAM_CHUNK_SEC = 4; // Crisp 4s chunks cut Time-To-First-Audio & unbuffered seek latency
+const STREAM_PREFETCH_CHUNKS = 15; // Buffer 60s ahead of playhead
+const STREAM_BACKWARD_CHUNKS = 3; // Keep 12s decoded behind playhead so -10s backward seek is instant
+const WORKER_RECYCLE_AFTER_CHUNKS = 72; // Proactively recycle WASM worker every ~4.8 min of decoded audio to prevent Emscripten heap leaks
 const CHUNK_EXEC_TIMEOUT_MS = 25000; // Abort & recycle worker if a single chunk ever stalls
 const STREAM_MSE_MIME = 'audio/mp4; codecs="mp4a.40.2"';
 
@@ -777,6 +1124,10 @@ export class StreamingAudioBridge {
   private sourceOpenPromise: Promise<void> | null = null;
 
   private decodedChunks = new Set<number>();
+  private lastAppendedChunkIdx: number | null = null;
+  private activeDecodingChunkIdx: number | null = null;
+  private preemptedFlag = false;
+  private preemptAbortReject: ((reason?: unknown) => void) | null = null;
   private targetPlayheadSec = 0;
   private destroyed = false;
   private workerReady = false;
@@ -863,22 +1214,142 @@ export class StreamingAudioBridge {
   }
 
   /**
+   * Checks actual browser MSE SourceBuffer.buffered ranges directly (ground truth)
+   * so silent browser coded-frame eviction behind the playhead is always detected.
+   */
+  private isRangeInSourceBuffer(startSec: number, endSec: number): boolean {
+    const sb = this.sourceBuffer;
+    if (!sb) return false;
+    try {
+      const b = sb.buffered;
+      const checkStart = Math.max(0, startSec);
+      const checkEnd = Math.max(checkStart, endSec);
+      for (let i = 0; i < b.length; i++) {
+        // Allow up to 0.12s tolerance at range boundaries for AAC encoder priming / packet rounding
+        if (b.start(i) <= checkStart + 0.12 && b.end(i) >= checkEnd - 0.12) {
+          return true;
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return false;
+  }
+
+  /**
+   * Synchronizes `decodedChunks` against actual `SourceBuffer.buffered` ranges,
+   * removing any chunk index that the browser silently evicted from MSE memory.
+   */
+  private syncDecodedChunksWithSourceBuffer(): void {
+    if (!this.sourceBuffer || this.decodedChunks.size === 0) return;
+    for (const idx of Array.from(this.decodedChunks)) {
+      const cStart = idx * STREAM_CHUNK_SEC;
+      if (this.totalDurationSec > 0 && cStart >= this.totalDurationSec - 0.1) {
+        continue;
+      }
+      const cEnd =
+        this.totalDurationSec > 0
+          ? Math.min(this.totalDurationSec, cStart + STREAM_CHUNK_SEC)
+          : cStart + STREAM_CHUNK_SEC;
+      if (cEnd - cStart <= 0.25) continue;
+      if (!this.isRangeInSourceBuffer(cStart + 0.1, cEnd - 0.15)) {
+        this.decodedChunks.delete(idx);
+      }
+    }
+  }
+
+  /**
+   * Preempts an in-flight non-playhead prefetch job immediately so an urgent
+   * backward/forward seek starts decoding the playhead chunk within ~150ms.
+   */
+  private preemptInFlightPrefetch(neededChunkIdx: number): void {
+    if (
+      this.destroyed ||
+      this.activeDecodingChunkIdx === null ||
+      this.activeDecodingChunkIdx === neededChunkIdx ||
+      !this.preemptAbortReject
+    ) {
+      return;
+    }
+    this.preemptedFlag = true;
+    const abortFn = this.preemptAbortReject;
+    this.preemptAbortReject = null;
+    abortFn(new Error('PREEMPT_FOR_URGENT_SEEK'));
+  }
+
+  /**
+   * Explicit seek handler for backward/forward jumps: updates playhead, verifies real
+   * MSE buffer coverage, and preempts any stale background prefetch immediately.
+   */
+  public seekTo(timeSec: number): void {
+    if (this.destroyed || !Number.isFinite(timeSec) || timeSec < 0) return;
+    this.targetPlayheadSec = timeSec;
+    this.syncDecodedChunksWithSourceBuffer();
+    const neededIdx = Math.floor(timeSec / STREAM_CHUNK_SEC);
+    if (!this.decodedChunks.has(neededIdx) && !this.isTimeBuffered(timeSec)) {
+      this.preemptInFlightPrefetch(neededIdx);
+    }
+    this.wakeLoop();
+  }
+
+  /**
    * Notifies the bridge of current playback/seek position.
    * Immediately prioritizes decoding the chunk at `timeSec` if not yet buffered.
    */
   public notifyTime(timeSec: number): void {
     if (this.destroyed || !Number.isFinite(timeSec) || timeSec < 0) return;
     this.targetPlayheadSec = timeSec;
+    const neededIdx = Math.floor(timeSec / STREAM_CHUNK_SEC);
+    if (
+      this.activeDecodingChunkIdx !== null &&
+      this.activeDecodingChunkIdx !== neededIdx &&
+      !this.isTimeBuffered(timeSec)
+    ) {
+      this.syncDecodedChunksWithSourceBuffer();
+      if (!this.decodedChunks.has(neededIdx)) {
+        this.preemptInFlightPrefetch(neededIdx);
+      }
+    }
     this.wakeLoop();
   }
 
   public isTimeBuffered(timeSec: number): boolean {
-    const idx = Math.floor(Math.max(0, timeSec) / STREAM_CHUNK_SEC);
+    const clamped = Math.max(0, timeSec);
+    if (this.sourceBuffer) {
+      try {
+        const b = this.sourceBuffer.buffered;
+        for (let i = 0; i < b.length; i++) {
+          const start = b.start(i);
+          const end = b.end(i);
+          // Allow small priming tolerance at start of range (e.g. 0.000 vs 0.021s)
+          if (clamped >= start - 0.08 && clamped <= end - 0.04) {
+            return true;
+          }
+          if (
+            this.totalDurationSec > 0 &&
+            clamped >= this.totalDurationSec - 0.25 &&
+            end >= this.totalDurationSec - 0.35 &&
+            clamped >= start - 0.08
+          ) {
+            return true;
+          }
+        }
+        return false;
+      } catch {
+        // fall through to chunk set
+      }
+    }
+    const idx = Math.floor(clamped / STREAM_CHUNK_SEC);
     return this.decodedChunks.has(idx);
   }
 
   public destroy(): void {
     this.destroyed = true;
+    if (this.preemptAbortReject) {
+      const abortFn = this.preemptAbortReject;
+      this.preemptAbortReject = null;
+      abortFn(new Error('BRIDGE_DESTROYED'));
+    }
     this.wakeLoop();
 
     if (this.cleanupInput) {
@@ -907,6 +1378,8 @@ export class StreamingAudioBridge {
     this.mediaSource = null;
     this.sourceBuffer = null;
     this.decodedChunks.clear();
+    this.lastAppendedChunkIdx = null;
+    this.activeDecodingChunkIdx = null;
   }
 
   private wakeLoop(): void {
@@ -932,31 +1405,43 @@ export class StreamingAudioBridge {
   }
 
   private async spawnAndMountWorker(): Promise<void> {
-    if (!this.coreURL || !this.wasmURL) {
-      const urls = await getFFmpegCoreBlobUrls((p) => {
-        if (this.destroyed) return;
-        this.onStatus?.({
-          state: 'initializing',
-          message: p.message,
-          bufferedAheadSec: 0,
-          currentChunkIndex: Math.floor(this.targetPlayheadSec / STREAM_CHUNK_SEC),
-        });
+    let workerFfmpeg = await claimPrewarmedFFmpegWorker();
+
+    if (workerFfmpeg) {
+      workerFfmpeg.on('log', ({ message }) => {
+        if (message && !FFMPEG_BANNER_LINE_RE.test(message.trim())) {
+          this.recentLogs.push(message.trim());
+          if (this.recentLogs.length > 20) this.recentLogs.shift();
+        }
       });
-      this.coreURL = urls.coreURL;
-      this.wasmURL = urls.wasmURL;
+    } else {
+      if (!this.coreURL || !this.wasmURL) {
+        const urls = await getFFmpegCoreBlobUrls((p) => {
+          if (this.destroyed) return;
+          this.onStatus?.({
+            state: 'initializing',
+            message: p.message,
+            bufferedAheadSec: 0,
+            currentChunkIndex: Math.floor(this.targetPlayheadSec / STREAM_CHUNK_SEC),
+          });
+        });
+        this.coreURL = urls.coreURL;
+        this.wasmURL = urls.wasmURL;
+      }
+
+      if (this.destroyed) return;
+
+      workerFfmpeg = new FFmpeg();
+      workerFfmpeg.on('log', ({ message }) => {
+        if (message && !FFMPEG_BANNER_LINE_RE.test(message.trim())) {
+          this.recentLogs.push(message.trim());
+          if (this.recentLogs.length > 20) this.recentLogs.shift();
+        }
+      });
+
+      await loadFFmpegWithTimeout(workerFfmpeg, this.coreURL, this.wasmURL, 25000);
     }
 
-    if (this.destroyed) return;
-
-    const workerFfmpeg = new FFmpeg();
-    workerFfmpeg.on('log', ({ message }) => {
-      if (message && !FFMPEG_BANNER_LINE_RE.test(message.trim())) {
-        this.recentLogs.push(message.trim());
-        if (this.recentLogs.length > 20) this.recentLogs.shift();
-      }
-    });
-
-    await loadFFmpegWithTimeout(workerFfmpeg, this.coreURL, this.wasmURL, 25000);
     if (this.destroyed) {
       try {
         workerFfmpeg.terminate();
@@ -983,6 +1468,13 @@ export class StreamingAudioBridge {
     this.cleanupInput = mounted.cleanup;
     this.chunksDecodedByCurrentWorker = 0;
     this.workerReady = true;
+
+    // Quietly replenish 1 standby worker in the background so seek preemption / periodic recycle is ~0ms
+    setTimeout(() => {
+      if (!this.destroyed) {
+        warmStandbyWorker();
+      }
+    }, 300);
   }
 
   /**
@@ -1032,10 +1524,12 @@ export class StreamingAudioBridge {
   }
 
   private pickNextChunkToDecode(): number | null {
+    this.syncDecodedChunksWithSourceBuffer();
+
     const currentIdx = Math.floor(this.targetPlayheadSec / STREAM_CHUNK_SEC);
     const maxIdx =
       this.totalDurationSec > 0
-        ? Math.max(0, Math.ceil(this.totalDurationSec / STREAM_CHUNK_SEC) - 1)
+        ? Math.max(0, Math.ceil(Math.max(0.01, this.totalDurationSec - 0.15) / STREAM_CHUNK_SEC) - 1)
         : currentIdx + STREAM_PREFETCH_CHUNKS;
 
     // 1. Always prioritize the exact chunk at the current playhead first!
@@ -1043,8 +1537,22 @@ export class StreamingAudioBridge {
       return currentIdx;
     }
 
-    // 2. Prefetch upcoming chunks ahead of the playhead
-    for (let offset = 1; offset <= STREAM_PREFETCH_CHUNKS; offset++) {
+    // 2. Ensure immediate next chunk (+1) is buffered for uninterrupted forward playback
+    if (currentIdx + 1 <= maxIdx && !this.decodedChunks.has(currentIdx + 1)) {
+      return currentIdx + 1;
+    }
+
+    // 3. Proactively buffer 3 chunks behind playhead (-12s) so clicking Backward (-10s) after resume/seek has instant 0ms audio!
+    for (let back = 1; back <= STREAM_BACKWARD_CHUNKS; back++) {
+      const prevIdx = currentIdx - back;
+      if (prevIdx < 0) break;
+      if (prevIdx <= maxIdx && !this.decodedChunks.has(prevIdx)) {
+        return prevIdx;
+      }
+    }
+
+    // 4. Prefetch remaining upcoming chunks ahead of the playhead
+    for (let offset = 2; offset <= STREAM_PREFETCH_CHUNKS; offset++) {
       const idx = currentIdx + offset;
       if (idx > maxIdx) break;
       if (!this.decodedChunks.has(idx)) {
@@ -1109,8 +1617,21 @@ export class StreamingAudioBridge {
           if (this.destroyed) break;
         }
 
+        this.preemptedFlag = false;
+        this.activeDecodingChunkIdx = nextChunkIdx;
         const ok = await this.decodeAndAppendChunk(nextChunkIdx);
+        this.activeDecodingChunkIdx = null;
         if (this.destroyed) break;
+
+        if (this.preemptedFlag) {
+          this.preemptedFlag = false;
+          try {
+            await this.recycleWorker('urgent seek preemption');
+          } catch (recErr) {
+            console.warn('[StreamingAudioBridge] Preempt recycle warning:', recErr);
+          }
+          continue;
+        }
 
         if (ok) {
           this.consecutiveFailures = 0;
@@ -1130,7 +1651,7 @@ export class StreamingAudioBridge {
           });
           this.onChunkReady?.(chunkStart, chunkEnd);
         } else {
-          if (this.totalDurationSec > 0 && nextChunkIdx * STREAM_CHUNK_SEC >= this.totalDurationSec) {
+          if (this.totalDurationSec > 0 && nextChunkIdx * STREAM_CHUNK_SEC >= this.totalDurationSec - 0.15) {
             this.decodedChunks.add(nextChunkIdx);
           } else if (!this.mediaSource || this.mediaSource.readyState !== 'open') {
             this.onStatus?.({
@@ -1165,6 +1686,7 @@ export class StreamingAudioBridge {
         }
       }
     } finally {
+      this.activeDecodingChunkIdx = null;
       this.loopRunning = false;
     }
   }
@@ -1182,7 +1704,7 @@ export class StreamingAudioBridge {
       const buffered = sb.buffered;
       if (buffered.length === 0) return;
 
-      const keepBehindSec = aggressive ? 20 : 120;
+      const keepBehindSec = aggressive ? 30 : 120;
       const keepAheadSec = aggressive ? 90 : 260;
 
       // 1. Evict audio behind current playhead
@@ -1192,13 +1714,7 @@ export class StreamingAudioBridge {
         if (this.destroyed || this.mediaSource.readyState !== 'open') return;
         sb.remove(0, safeEvictEnd);
         await this.waitForSourceBufferIdle(sb);
-
-        const evictedMaxIdx = Math.floor(safeEvictEnd / STREAM_CHUNK_SEC);
-        for (const idx of Array.from(this.decodedChunks)) {
-          if (idx <= evictedMaxIdx) {
-            this.decodedChunks.delete(idx);
-          }
-        }
+        this.syncDecodedChunksWithSourceBuffer();
       }
 
       // 2. Evict distant future audio (e.g. if user sought far ahead then jumped back)
@@ -1210,13 +1726,7 @@ export class StreamingAudioBridge {
           if (this.destroyed || this.mediaSource.readyState !== 'open') return;
           sb.remove(farFutureStart, lastEnd + 1);
           await this.waitForSourceBufferIdle(sb);
-
-          const evictedMinIdx = Math.floor(farFutureStart / STREAM_CHUNK_SEC);
-          for (const idx of Array.from(this.decodedChunks)) {
-            if (idx >= evictedMinIdx) {
-              this.decodedChunks.delete(idx);
-            }
-          }
+          this.syncDecodedChunksWithSourceBuffer();
         }
       }
     } catch {
@@ -1231,14 +1741,43 @@ export class StreamingAudioBridge {
       return await Promise.race([
         this.ffmpeg.exec(args),
         new Promise<never>((_, reject) => {
+          this.preemptAbortReject = reject;
           timer = setTimeout(() => {
             reject(new Error(`FFmpeg chunk timed out after ${CHUNK_EXEC_TIMEOUT_MS / 1000}s`));
           }, CHUNK_EXEC_TIMEOUT_MS);
         }),
       ]);
     } finally {
+      this.preemptAbortReject = null;
       if (timer) clearTimeout(timer);
     }
+  }
+
+  private prepareSourceBufferForChunk(sb: SourceBuffer, chunkIdx: number, chunkStart: number, chunkDur: number): void {
+    if (sb.mode !== 'segments') sb.mode = 'segments';
+    // Reset MSE parser state cleanly before non-sequential / backward appends
+    if (this.lastAppendedChunkIdx !== null && chunkIdx !== this.lastAppendedChunkIdx + 1) {
+      try {
+        if (!sb.updating && this.mediaSource && this.mediaSource.readyState === 'open') {
+          sb.abort();
+        }
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      sb.appendWindowStart = 0;
+      sb.appendWindowEnd = Number.POSITIVE_INFINITY;
+      sb.appendWindowStart = Math.max(0, chunkStart);
+      const maxWinEnd =
+        this.totalDurationSec > 0 && Number.isFinite(this.totalDurationSec)
+          ? Math.max(chunkStart + 0.1, Math.min(this.totalDurationSec + 0.5, chunkStart + chunkDur + 0.1))
+          : chunkStart + chunkDur + 0.1;
+      sb.appendWindowEnd = maxWinEnd;
+    } catch {
+      // ignore if browser restricts appendWindow updates
+    }
+    sb.timestampOffset = chunkStart;
   }
 
   private async decodeAndAppendChunk(chunkIdx: number): Promise<boolean> {
@@ -1252,33 +1791,46 @@ export class StreamingAudioBridge {
     }
 
     const chunkStart = chunkIdx * STREAM_CHUNK_SEC;
-    if (this.totalDurationSec > 0 && chunkStart >= this.totalDurationSec) return false;
+    if (this.totalDurationSec > 0 && chunkStart >= this.totalDurationSec - 0.15) {
+      this.decodedChunks.add(chunkIdx);
+      return false;
+    }
 
     const remaining = this.totalDurationSec > 0 ? this.totalDurationSec - chunkStart : STREAM_CHUNK_SEC;
-    const chunkDur = Math.min(STREAM_CHUNK_SEC + 0.15, remaining);
-    if (chunkDur <= 0.05) return false;
+    const chunkDur = Math.min(STREAM_CHUNK_SEC + 0.12, remaining);
+    if (chunkDur <= 0.15) {
+      if (this.totalDurationSec > 0) this.decodedChunks.add(chunkIdx);
+      return false;
+    }
 
     const outPath = `/stream_chunk_${chunkIdx}.m4s`;
 
     try {
+      const probeArgs =
+        this.audioStreamIndex === 0 && this.consecutiveFailures === 0
+          ? ['-probesize', '2097152', '-analyzeduration', '2000000']
+          : [];
       const exitCode = await this.execChunkWithTimeout([
         '-hide_banner', '-nostats', '-loglevel', 'error',
+        ...probeArgs,
         '-ss', chunkStart.toFixed(3),
         '-i', this.inputPath,
         '-t', chunkDur.toFixed(3),
         '-map', `0:a:${this.audioStreamIndex}`,
-        '-vn', '-sn',
+        '-vn', '-sn', '-dn',
+        '-af', 'aresample=async=1:first_pts=0',
         '-c:a', 'aac',
-        '-b:a', '192k',
+        '-b:a', '160k',
         '-ac', '2',
         '-ar', '48000',
         '-avoid_negative_ts', 'make_zero',
         '-f', 'mp4',
         '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
+        '-frag_duration', '1000000',
         outPath,
       ]);
 
-      if (this.destroyed) return false;
+      if (this.destroyed || this.preemptedFlag) return false;
       if (exitCode !== 0) {
         this.lastFailureReason = `ffmpeg exit ${exitCode}`;
         console.warn(`[StreamingAudioBridge] Chunk ${chunkIdx} exited with code ${exitCode}`);
@@ -1292,7 +1844,7 @@ export class StreamingAudioBridge {
         // ignore
       }
 
-      if (this.destroyed) return false;
+      if (this.destroyed || this.preemptedFlag) return false;
       if (!this.sourceBuffer || !this.mediaSource || this.mediaSource.readyState !== 'open') {
         this.lastFailureReason = 'MediaSource closed';
         return false;
@@ -1303,10 +1855,16 @@ export class StreamingAudioBridge {
         return false;
       }
 
+      // Skip appending stale far-away prefetch chunks if user jumped elsewhere during decode
+      const liveTargetIdx = Math.floor(this.targetPlayheadSec / STREAM_CHUNK_SEC);
+      if (Math.abs(chunkIdx - liveTargetIdx) > STREAM_PREFETCH_CHUNKS + 3) {
+        return false;
+      }
+
       const sb = this.sourceBuffer;
       await this.evictStaleBuffers(sb, false);
       await this.waitForSourceBufferIdle(sb);
-      if (this.destroyed || this.mediaSource.readyState !== 'open') {
+      if (this.destroyed || this.preemptedFlag || this.mediaSource.readyState !== 'open') {
         this.lastFailureReason = 'MediaSource closed';
         return false;
       }
@@ -1328,29 +1886,35 @@ export class StreamingAudioBridge {
       bytes.set(rawData);
 
       try {
-        if (sb.mode !== 'segments') sb.mode = 'segments';
-        sb.timestampOffset = chunkStart;
+        this.prepareSourceBufferForChunk(sb, chunkIdx, chunkStart, chunkDur);
         sb.appendBuffer(bytes.buffer);
         await this.waitForSourceBufferIdle(sb);
+        this.lastAppendedChunkIdx = chunkIdx;
         return true;
-      } catch (appendErr: any) {
-        if (appendErr?.name === 'QuotaExceededError') {
+      } catch (appendErr: unknown) {
+        const errName = appendErr instanceof Error ? appendErr.name : '';
+        if (errName === 'QuotaExceededError') {
           await this.evictStaleBuffers(sb, true);
           await this.waitForSourceBufferIdle(sb);
-          if (!this.destroyed && this.mediaSource.readyState === 'open') {
-            sb.timestampOffset = chunkStart;
+          if (!this.destroyed && !this.preemptedFlag && this.mediaSource.readyState === 'open') {
+            this.prepareSourceBufferForChunk(sb, chunkIdx, chunkStart, chunkDur);
             sb.appendBuffer(bytes.buffer);
             await this.waitForSourceBufferIdle(sb);
+            this.lastAppendedChunkIdx = chunkIdx;
             return true;
           }
         }
-        this.lastFailureReason = `SourceBuffer ${appendErr?.name || 'append'} error`;
+        this.lastFailureReason = `SourceBuffer ${errName || 'append'} error`;
         console.warn('[StreamingAudioBridge] SourceBuffer append error:', appendErr);
         return false;
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
+      if (this.preemptedFlag) {
+        return false;
+      }
       if (!this.destroyed) {
-        this.lastFailureReason = String(err?.message || err || 'decode exception');
+        const msg = err instanceof Error ? err.message : String(err || 'decode exception');
+        this.lastFailureReason = msg;
         console.warn(`[StreamingAudioBridge] Failed decoding chunk ${chunkIdx}:`, err);
       }
       return false;

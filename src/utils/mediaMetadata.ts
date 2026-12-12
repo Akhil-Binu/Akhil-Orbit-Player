@@ -162,74 +162,114 @@ function decodeMp4LanguageCode(code: number): string {
   return (c1 + c2 + c3).toLowerCase();
 }
 
+const mp4MoovCache = new WeakMap<File, Promise<ArrayBuffer | null>>();
+const mkvTracksCache = new WeakMap<File, Promise<ArrayBuffer | null>>();
+
 /**
  * Robustly finds and reads the MP4/MOV 'moov' atom from anywhere in the file.
  * Handles both fast-start (moov at start) and non-fast-start (moov at tail or after mdat).
+ * Results are WeakMap-cached per File so metadata inspection, audio extraction, and subtitle
+ * extraction never re-read the moov atom from disk.
  */
 async function findAndReadMp4Moov(file: File): Promise<ArrayBuffer | null> {
-  const fileSize = file.size;
+  const cached = mp4MoovCache.get(file);
+  if (cached) return cached;
 
-  // 1. Box walk from the beginning of the file
-  let offset = 0;
-  let steps = 0;
-  while (offset + 8 <= fileSize && steps < 100) {
-    steps++;
-    const headerBuf = await file.slice(offset, Math.min(fileSize, offset + 16)).arrayBuffer();
-    if (headerBuf.byteLength < 8) break;
-    const view = new DataView(headerBuf);
-    let size = view.getUint32(0);
-    let type = '';
-    for (let i = 0; i < 4; i++) {
-      type += String.fromCharCode(view.getUint8(4 + i));
+  const task = (async () => {
+    const fileSize = file.size;
+
+    // 1. Box walk from the beginning of the file
+    let offset = 0;
+    let steps = 0;
+    while (offset + 8 <= fileSize && steps < 512) {
+      steps++;
+      const headerBuf = await file.slice(offset, Math.min(fileSize, offset + 16)).arrayBuffer();
+      if (headerBuf.byteLength < 8) break;
+      const view = new DataView(headerBuf);
+      let size = view.getUint32(0);
+      let type = '';
+      for (let i = 0; i < 4; i++) {
+        type += String.fromCharCode(view.getUint8(4 + i));
+      }
+
+      if (size === 1) {
+        if (headerBuf.byteLength < 16) break;
+        size = Number(view.getBigUint64(8));
+      } else if (size === 0) {
+        size = fileSize - offset;
+      }
+
+      if (size < 8) break;
+
+      if (type === 'moov') {
+        const moovSliceSize = Math.min(size, 64 * 1024 * 1024); // Cap at 64MB for safety
+        return await file.slice(offset, offset + moovSliceSize).arrayBuffer();
+      }
+
+      if (offset + size > fileSize) break;
+      offset += size;
     }
 
-    if (size === 1) {
-      if (headerBuf.byteLength < 16) break;
-      size = Number(view.getBigUint64(8));
-    } else if (size === 0) {
-      size = fileSize - offset;
-    }
+    // 2. Fallback: Search for 'moov' signature in the first 32MB and trailing 32MB
+    const ranges = [
+      { start: 0, end: Math.min(fileSize, 32 * 1024 * 1024) },
+      { start: Math.max(0, fileSize - 32 * 1024 * 1024), end: fileSize }
+    ];
 
-    if (size < 8) break;
-
-    if (type === 'moov') {
-      const moovSliceSize = Math.min(size, 64 * 1024 * 1024); // Cap at 64MB for safety
-      return await file.slice(offset, offset + moovSliceSize).arrayBuffer();
-    }
-
-    if (offset + size > fileSize) break;
-    offset += size;
-  }
-
-  // 2. Fallback: Search for 'moov' signature in the first 32MB and trailing 32MB
-  const ranges = [
-    { start: 0, end: Math.min(fileSize, 32 * 1024 * 1024) },
-    { start: Math.max(0, fileSize - 32 * 1024 * 1024), end: fileSize }
-  ];
-
-  for (const range of ranges) {
-    if (range.end - range.start < 8) continue;
-    const chunkBuf = await file.slice(range.start, range.end).arrayBuffer();
-    const chunkBytes = new Uint8Array(chunkBuf);
-    for (let i = 0; i <= chunkBytes.length - 8; i++) {
-      // 'm', 'o', 'o', 'v'
-      if (
-        chunkBytes[i + 4] === 0x6d &&
-        chunkBytes[i + 5] === 0x6f &&
-        chunkBytes[i + 6] === 0x6f &&
-        chunkBytes[i + 7] === 0x76
-      ) {
-        const view = new DataView(chunkBuf, i, 8);
-        const boxSize = view.getUint32(0);
-        if (boxSize >= 8 && boxSize <= 64 * 1024 * 1024) {
-          const globalBoxStart = range.start + i;
-          return await file.slice(globalBoxStart, Math.min(fileSize, globalBoxStart + boxSize)).arrayBuffer();
+    for (const range of ranges) {
+      if (range.end - range.start < 8) continue;
+      const chunkBuf = await file.slice(range.start, range.end).arrayBuffer();
+      const chunkBytes = new Uint8Array(chunkBuf);
+      for (let i = 0; i <= chunkBytes.length - 8; i++) {
+        // 'm', 'o', 'o', 'v'
+        if (
+          chunkBytes[i + 4] === 0x6d &&
+          chunkBytes[i + 5] === 0x6f &&
+          chunkBytes[i + 6] === 0x6f &&
+          chunkBytes[i + 7] === 0x76
+        ) {
+          const view = new DataView(chunkBuf, i, 8);
+          const boxSize = view.getUint32(0);
+          if (boxSize >= 8 && boxSize <= 64 * 1024 * 1024) {
+            const globalBoxStart = range.start + i;
+            return await file.slice(globalBoxStart, Math.min(fileSize, globalBoxStart + boxSize)).arrayBuffer();
+          }
         }
       }
     }
-  }
 
-  return null;
+    return null;
+  })();
+
+  mp4MoovCache.set(file, task);
+  return task;
+}
+
+function isMp4aMp3InStsd(view: DataView, stsdStart: number, stsdEnd: number): boolean {
+  for (let i = stsdStart + 16; i <= stsdEnd - 12; i++) {
+    if (
+      view.getUint8(i) === 0x65 &&
+      view.getUint8(i + 1) === 0x73 &&
+      view.getUint8(i + 2) === 0x64 &&
+      view.getUint8(i + 3) === 0x73
+    ) {
+      // esds FullBox payload starts at i + 8; search for DecoderConfigDescriptor tag 0x04
+      const limit = Math.min(stsdEnd, i + 96);
+      for (let p = i + 8; p < limit - 3; p++) {
+        if (view.getUint8(p) === 0x04) {
+          let q = p + 1;
+          while (q < limit - 1 && (view.getUint8(q) & 0x80) !== 0) q++;
+          q++; // skip final size byte
+          if (q < limit) {
+            const oti = view.getUint8(q);
+            if (oti === 0x6b || oti === 0x69) return true;
+          }
+        }
+      }
+      break;
+    }
+  }
+  return false;
 }
 
 function parseMp4AudioTracksFromBuffer(buffer: ArrayBuffer): DetectedAudioTrack[] {
@@ -293,13 +333,16 @@ function parseMp4AudioTracksFromBuffer(buffer: ArrayBuffer): DetectedAudioTrack[
           for (let i = 0; i < 4; i++) {
             rawCodec += String.fromCharCode(view.getUint8(stsd.start + 12 + i));
           }
-          if (rawCodec === 'mp4a') codec = 'AAC';
+          if (rawCodec === 'mp4a') codec = isMp4aMp3InStsd(view, stsd.start, stsd.end) ? 'MP3' : 'AAC';
           else if (rawCodec === 'ac-3') codec = 'AC-3';
           else if (rawCodec === 'ec-3') codec = 'E-AC-3';
+          else if (rawCodec === 'ac-4') codec = 'AC-4';
           else if (rawCodec === 'Opus') codec = 'Opus';
           else if (rawCodec === 'alac') codec = 'ALAC';
           else if (rawCodec === 'fLaC') codec = 'FLAC';
           else if (rawCodec === 'samr') codec = 'AMR';
+          else if (rawCodec === '.mp3' || rawCodec.toLowerCase() === 'mp3 ') codec = 'MP3';
+          else if (['twos', 'sowt', 'lpcm', 'ipcm', 'fpcm', 'fl32', 'fl64', 'in24', 'in32'].includes(rawCodec.toLowerCase())) codec = 'PCM';
           else if (rawCodec.startsWith('dts')) codec = 'DTS';
           else codec = rawCodec.trim().toUpperCase() || 'Audio';
 
@@ -327,7 +370,7 @@ function parseMp4AudioTracksFromBuffer(buffer: ArrayBuffer): DetectedAudioTrack[
 
     const langName = resolveLanguageName(langCode);
     const channelDesc = channels === 1 ? 'Mono' : channels === 2 ? 'Stereo' : channels === 6 ? '5.1' : `${channels}ch`;
-    let label = trackTitle 
+    const label = trackTitle
       ? `Track ${trackId}: ${trackTitle} (${langName}) [${codec}]`
       : (langCode !== 'und'
           ? `Track ${trackId}: ${langName} (${codec} ${channelDesc})`
@@ -387,154 +430,196 @@ function readEbmlElementId(bytes: Uint8Array, start: number): { length: number; 
   return { length: len, id: id >>> 0 };
 }
 
-async function findAndReadMatroskaTracks(file: File): Promise<ArrayBuffer | null> {
-  const fileSize = file.size;
+async function scanBytesForMatroskaTracks(
+  file: File,
+  bytes: Uint8Array,
+  baseOffset: number
+): Promise<ArrayBuffer | null> {
+  for (let i = 0; i <= bytes.length - 4; i++) {
+    if (bytes[i] === 0x16 && bytes[i + 1] === 0x54 && bytes[i + 2] === 0xae && bytes[i + 3] === 0x6b) {
+      if (i >= 3 && bytes[i - 3] === 0x53 && bytes[i - 2] === 0xab) continue;
+      if (i >= 2 && bytes[i - 2] === 0x53 && bytes[i - 1] === 0xab) continue;
 
-  // 1. Try resolving Tracks directly from Segment SeekHead
-  try {
-    const headSlice = await file.slice(0, Math.min(fileSize, 256 * 1024)).arrayBuffer();
-    const headBytes = new Uint8Array(headSlice);
+      const sz = readEbmlVint(bytes, i + 4);
+      if (!sz) continue;
+      const pStart = i + 4 + sz.length;
+      if (pStart >= bytes.length) continue;
 
-    // Find Segment ID: 0x18538067
-    let segIdx = -1;
-    for (let i = 0; i <= Math.min(headBytes.length - 4, 1024); i++) {
-      if (headBytes[i] === 0x18 && headBytes[i + 1] === 0x53 && headBytes[i + 2] === 0x80 && headBytes[i + 3] === 0x67) {
-        segIdx = i;
-        break;
+      let hasTrackEntry = false;
+      for (let j = pStart; j < Math.min(bytes.length, pStart + 64); j++) {
+        if (bytes[j] === 0xae) { hasTrackEntry = true; break; }
       }
-    }
 
-    if (segIdx !== -1) {
-      const segSz = readEbmlVint(headBytes, segIdx + 4);
-      if (segSz) {
-        const segmentDataStart = segIdx + 4 + segSz.length;
-
-        // Find SeekHead ID: 0x114D9B74
-        let seekHeadIdx = -1;
-        for (let i = segmentDataStart; i <= Math.min(headBytes.length - 4, segmentDataStart + 4096); i++) {
-          if (headBytes[i] === 0x11 && headBytes[i + 1] === 0x4D && headBytes[i + 2] === 0x9B && headBytes[i + 3] === 0x74) {
-            seekHeadIdx = i;
-            break;
-          }
-        }
-
-        if (seekHeadIdx !== -1) {
-          const shSz = readEbmlVint(headBytes, seekHeadIdx + 4);
-          if (shSz) {
-            const shEnd = seekHeadIdx + 4 + shSz.length + shSz.value;
-            let p = seekHeadIdx + 4 + shSz.length;
-
-            while (p < shEnd && p < headBytes.length) {
-              const el = readEbmlElementId(headBytes, p);
-              if (!el) { p++; continue; }
-              const sz = readEbmlVint(headBytes, p + el.length);
-              if (!sz) { p++; continue; }
-              const nextP = p + el.length + sz.length + sz.value;
-
-              if (el.id === 0x4DBB) { // Seek entry
-                let sp = p + el.length + sz.length;
-                let seekId = 0;
-                let seekPos = -1;
-
-                while (sp < nextP && sp < headBytes.length) {
-                  const cel = readEbmlElementId(headBytes, sp);
-                  if (!cel) { sp++; continue; }
-                  const csz = readEbmlVint(headBytes, sp + cel.length);
-                  if (!csz) { sp++; continue; }
-                  const vStart = sp + cel.length + csz.length;
-
-                  if (cel.id === 0x53AB) { // SeekID
-                    let sid = 0;
-                    for (let k = 0; k < csz.value; k++) sid = (sid * 256) + headBytes[vStart + k];
-                    seekId = sid >>> 0;
-                  } else if (cel.id === 0x53AC) { // SeekPosition
-                    let spos = 0;
-                    for (let k = 0; k < csz.value; k++) spos = (spos * 256) + headBytes[vStart + k];
-                    seekPos = spos;
-                  }
-                  sp = vStart + csz.value;
-                }
-
-                if (seekId === 0x1654AE6B && seekPos >= 0) {
-                  const globalTracksOffset = segmentDataStart + seekPos;
-                  return await file.slice(globalTracksOffset, Math.min(fileSize, globalTracksOffset + 16 * 1024 * 1024)).arrayBuffer();
-                }
-              }
-              p = nextP;
-            }
-          }
-        }
-      }
-    }
-  } catch (err) {
-    console.warn('[MediaMetadata] SeekHead parse attempt failed, falling back to scanner:', err);
-  }
-
-  // 2. Fallback Scanner: searches for REAL Tracks element (filtering out SeekID false positives)
-  const maxSearch = Math.min(fileSize, 48 * 1024 * 1024);
-  const chunkSize = 6 * 1024 * 1024;
-  let offset = 0;
-
-  while (offset < maxSearch) {
-    const end = Math.min(maxSearch, offset + chunkSize + 64);
-    const chunk = await file.slice(offset, end).arrayBuffer();
-    const bytes = new Uint8Array(chunk);
-
-    for (let i = 0; i <= bytes.length - 4; i++) {
-      if (bytes[i] === 0x16 && bytes[i + 1] === 0x54 && bytes[i + 2] === 0xae && bytes[i + 3] === 0x6b) {
-        // Filter out SeekID payload inside SeekHead (preceded by 0x53AB)
-        if (i >= 3 && bytes[i - 3] === 0x53 && bytes[i - 2] === 0xab) continue;
-        if (i >= 2 && bytes[i - 2] === 0x53 && bytes[i - 1] === 0xab) continue;
-
-        const sz = readEbmlVint(bytes, i + 4);
-        if (!sz) continue;
-        const pStart = i + 4 + sz.length;
-        if (pStart >= bytes.length) continue;
-
-        // Verify TrackEntry (0xAE) exists in the payload
-        let hasTrackEntry = false;
-        for (let j = pStart; j < Math.min(bytes.length, pStart + 64); j++) {
-          if (bytes[j] === 0xae) { hasTrackEntry = true; break; }
-        }
-
-        if (hasTrackEntry) {
-          const globalOffset = offset + i;
-          return await file.slice(globalOffset, Math.min(fileSize, globalOffset + 16 * 1024 * 1024)).arrayBuffer();
-        }
-      }
-    }
-    offset += chunkSize;
-  }
-
-  // 3. Check trailing 16MB for files with metadata at tail
-  if (fileSize > 32 * 1024 * 1024) {
-    const tailStart = Math.max(0, fileSize - 16 * 1024 * 1024);
-    const tailChunk = await file.slice(tailStart, fileSize).arrayBuffer();
-    const bytes = new Uint8Array(tailChunk);
-
-    for (let i = 0; i <= bytes.length - 4; i++) {
-      if (bytes[i] === 0x16 && bytes[i + 1] === 0x54 && bytes[i + 2] === 0xae && bytes[i + 3] === 0x6b) {
-        if (i >= 3 && bytes[i - 3] === 0x53 && bytes[i - 2] === 0xab) continue;
-        if (i >= 2 && bytes[i - 2] === 0x53 && bytes[i - 1] === 0xab) continue;
-
-        const sz = readEbmlVint(bytes, i + 4);
-        if (!sz) continue;
-        const pStart = i + 4 + sz.length;
-        if (pStart < bytes.length) {
-          let hasTrackEntry = false;
-          for (let j = pStart; j < Math.min(bytes.length, pStart + 64); j++) {
-            if (bytes[j] === 0xae) { hasTrackEntry = true; break; }
-          }
-          if (hasTrackEntry) {
-            const globalOffset = tailStart + i;
-            return await file.slice(globalOffset, fileSize).arrayBuffer();
-          }
-        }
+      if (hasTrackEntry) {
+        return await sliceExactMatroskaTracks(file, baseOffset + i);
       }
     }
   }
-
   return null;
+}
+
+async function sliceExactMatroskaTracks(file: File, globalTracksOffset: number): Promise<ArrayBuffer> {
+  const fileSize = file.size;
+  const hdrBuf = await file.slice(globalTracksOffset, Math.min(fileSize, globalTracksOffset + 16)).arrayBuffer();
+  const hdrBytes = new Uint8Array(hdrBuf);
+  if (hdrBytes.length >= 5) {
+    const sz = readEbmlVint(hdrBytes, 4);
+    if (sz && sz.value > 0 && sz.value < 2 * 1024 * 1024) {
+      const exactLen = 4 + sz.length + sz.value;
+      return await file.slice(globalTracksOffset, Math.min(fileSize, globalTracksOffset + exactLen)).arrayBuffer();
+    }
+  }
+  return await file.slice(globalTracksOffset, Math.min(fileSize, globalTracksOffset + 512 * 1024)).arrayBuffer();
+}
+
+async function findAndReadMatroskaTracks(file: File): Promise<ArrayBuffer | null> {
+  const cached = mkvTracksCache.get(file);
+  if (cached) return cached;
+
+  const task = (async () => {
+    const fileSize = file.size;
+
+    // 1. Fast path: inspect first 256 KB for SeekHead, direct Tracks element, or top-level EBML walk
+    try {
+      const headSlice = await file.slice(0, Math.min(fileSize, 256 * 1024)).arrayBuffer();
+      const headBytes = new Uint8Array(headSlice);
+
+      // Find Segment ID: 0x18538067
+      let segIdx = -1;
+      for (let i = 0; i <= Math.min(headBytes.length - 4, 1024); i++) {
+        if (headBytes[i] === 0x18 && headBytes[i + 1] === 0x53 && headBytes[i + 2] === 0x80 && headBytes[i + 3] === 0x67) {
+          segIdx = i;
+          break;
+        }
+      }
+
+      if (segIdx !== -1) {
+        const segSz = readEbmlVint(headBytes, segIdx + 4);
+        if (segSz) {
+          const segmentDataStart = segIdx + 4 + segSz.length;
+
+          // Walk top-level Segment children (SeekHead / Info / Tracks / Void / Attachments) without scanning MBs!
+          let walkPos = segmentDataStart;
+          let walkSteps = 0;
+          while (walkPos + 8 < fileSize && walkSteps < 48) {
+            walkSteps++;
+            let elBytes: Uint8Array;
+            let localOff = 0;
+            if (walkPos + 16 <= headBytes.length) {
+              elBytes = headBytes;
+              localOff = walkPos;
+            } else {
+              const stepBuf = await file.slice(walkPos, Math.min(fileSize, walkPos + 16)).arrayBuffer();
+              elBytes = new Uint8Array(stepBuf);
+              localOff = 0;
+            }
+
+            const el = readEbmlElementId(elBytes, localOff);
+            if (!el) break;
+            const sz = readEbmlVint(elBytes, localOff + el.length);
+            if (!sz) break;
+            const elemHeaderLen = el.length + sz.length;
+            const elemTotalLen = elemHeaderLen + sz.value;
+
+            if (el.id === 0x1654AE6B) { // Tracks!
+              const endOffset = Math.min(fileSize, walkPos + Math.min(elemTotalLen, 2 * 1024 * 1024));
+              if (endOffset <= headBytes.length) {
+                return headSlice.slice(walkPos, endOffset);
+              }
+              return await file.slice(walkPos, endOffset).arrayBuffer();
+            }
+
+            if (el.id === 0x1F43B675) { // Cluster reached -> Tracks wasn't before Clusters
+              break;
+            }
+
+            if (el.id === 0x114D9B74 && walkPos + elemTotalLen <= headBytes.length) { // SeekHead in headSlice
+              let p = walkPos + elemHeaderLen;
+              const shEnd = walkPos + elemTotalLen;
+              while (p < shEnd && p < headBytes.length) {
+                const subEl = readEbmlElementId(headBytes, p);
+                if (!subEl) { p++; continue; }
+                const subSz = readEbmlVint(headBytes, p + subEl.length);
+                if (!subSz) { p++; continue; }
+                const nextP = p + subEl.length + subSz.length + subSz.value;
+
+                if (subEl.id === 0x4DBB) {
+                  let sp = p + subEl.length + subSz.length;
+                  let seekId = 0;
+                  let seekPos = -1;
+                  while (sp < nextP && sp < headBytes.length) {
+                    const cel = readEbmlElementId(headBytes, sp);
+                    if (!cel) { sp++; continue; }
+                    const csz = readEbmlVint(headBytes, sp + cel.length);
+                    if (!csz) { sp++; continue; }
+                    const vStart = sp + cel.length + csz.length;
+                    if (cel.id === 0x53AB) {
+                      let sid = 0;
+                      for (let k = 0; k < csz.value; k++) sid = (sid * 256) + headBytes[vStart + k];
+                      seekId = sid >>> 0;
+                    } else if (cel.id === 0x53AC) {
+                      let spos = 0;
+                      for (let k = 0; k < csz.value; k++) spos = (spos * 256) + headBytes[vStart + k];
+                      seekPos = spos;
+                    }
+                    sp = vStart + csz.value;
+                  }
+                  if (seekId === 0x1654AE6B && seekPos >= 0) {
+                    const globalTracksOffset = segmentDataStart + seekPos;
+                    return await sliceExactMatroskaTracks(file, globalTracksOffset);
+                  }
+                }
+                p = nextP;
+              }
+            }
+
+            if (sz.value === 0 || elemTotalLen <= 0) break;
+            walkPos += elemTotalLen;
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('[MediaMetadata] Fast EBML header walk failed, falling back to scanner:', err);
+    }
+
+    // 2. Tail fast-check: muxers that defer metadata usually place Tracks at the end of the file;
+    // inspect trailing 4 MB BEFORE scanning up to 48 MB of Cluster data!
+    if (fileSize > 4 * 1024 * 1024) {
+      const quickTailStart = Math.max(0, fileSize - 4 * 1024 * 1024);
+      const quickTailBuf = await file.slice(quickTailStart, fileSize).arrayBuffer();
+      const foundTail = await scanBytesForMatroskaTracks(file, new Uint8Array(quickTailBuf), quickTailStart);
+      if (foundTail) return foundTail;
+    }
+
+    // 3. Fallback Scanner: searches forward up to 48 MB (filtering out SeekID false positives)
+    const maxSearch = Math.min(fileSize, 48 * 1024 * 1024);
+    const chunkSize = 6 * 1024 * 1024;
+    let offset = 0;
+
+    while (offset < maxSearch) {
+      const end = Math.min(maxSearch, offset + chunkSize + 64);
+      const chunk = await file.slice(offset, end).arrayBuffer();
+      const found = await scanBytesForMatroskaTracks(file, new Uint8Array(chunk), offset);
+      if (found) return found;
+      offset += chunkSize;
+    }
+
+    // 4. Extended trailing 16MB sweep (excluding last 4MB already scanned)
+    if (fileSize > 32 * 1024 * 1024) {
+      const tailStart = Math.max(0, fileSize - 16 * 1024 * 1024);
+      const tailEnd = Math.max(tailStart, fileSize - 4 * 1024 * 1024 + 64);
+      if (tailEnd > tailStart) {
+        const tailChunk = await file.slice(tailStart, tailEnd).arrayBuffer();
+        const found = await scanBytesForMatroskaTracks(file, new Uint8Array(tailChunk), tailStart);
+        if (found) return found;
+      }
+    }
+
+    return null;
+  })();
+
+  mkvTracksCache.set(file, task);
+  return task;
 }
 
 function parseMatroskaAudioTracksFromBuffer(buffer: ArrayBuffer): DetectedAudioTrack[] {
@@ -579,16 +664,20 @@ function parseMatroskaAudioTracksFromBuffer(buffer: ArrayBuffer): DetectedAudioT
             const valStart = p + childEl.length + childSize.length;
 
             if (childEl.id === 0xD7 && childSize.value > 0) {
-              trackNumber = bytes[valStart];
+              let tn = 0;
+              for (let k = 0; k < childSize.value; k++) {
+                tn = (tn * 256) + bytes[valStart + k];
+              }
+              if (tn > 0) trackNumber = tn;
             } else if (childEl.id === 0x83 && childSize.value > 0) {
               trackType = bytes[valStart];
             } else if (childEl.id === 0x536E) {
-              trackName = new TextDecoder().decode(bytes.slice(valStart, valStart + childSize.value)).trim();
+              trackName = new TextDecoder().decode(bytes.slice(valStart, valStart + childSize.value)).replace(/\0+$/g, '').trim();
             } else if (childEl.id === 0x22B59C || childEl.id === 0x22B59D) {
-              const langStr = new TextDecoder().decode(bytes.slice(valStart, valStart + childSize.value)).trim();
+              const langStr = new TextDecoder().decode(bytes.slice(valStart, valStart + childSize.value)).replace(/\0+$/g, '').trim();
               if (langStr) language = langStr;
             } else if (childEl.id === 0x86) {
-              codecId = new TextDecoder().decode(bytes.slice(valStart, valStart + childSize.value)).trim();
+              codecId = new TextDecoder().decode(bytes.slice(valStart, valStart + childSize.value)).replace(/\0+$/g, '').trim();
             } else if (childEl.id === 0xE1) {
               // Audio sub-elements
               let ap = valStart;
@@ -683,9 +772,19 @@ function parseMatroskaAudioTracksFromBuffer(buffer: ArrayBuffer): DetectedAudioT
 // 3. AVI Container Parser
 // ==========================================
 
+const aviHeaderCache = new WeakMap<File, Promise<ArrayBuffer>>();
+
+function getAviHeaderSlice(file: File): Promise<ArrayBuffer> {
+  const cached = aviHeaderCache.get(file);
+  if (cached) return cached;
+  const task = file.slice(0, Math.min(file.size, 2 * 1024 * 1024)).arrayBuffer();
+  aviHeaderCache.set(file, task);
+  return task;
+}
+
 async function parseAviAudioTracks(file: File): Promise<DetectedAudioTrack[]> {
   try {
-    const slice = await file.slice(0, Math.min(file.size, 4 * 1024 * 1024)).arrayBuffer();
+    const slice = await getAviHeaderSlice(file);
     const view = new DataView(slice);
     if (slice.byteLength < 12) return [];
 
@@ -739,9 +838,12 @@ async function parseAviAudioTracks(file: File): Promise<DetectedAudioTrack[]> {
                   const tag = view.getUint16(strhPos + 8, true);
                   channels = view.getUint16(strhPos + 10, true) || 2;
                   if (tag === 0x0055) codec = 'MP3';
+                  else if (tag === 0x0050) codec = 'MP2';
                   else if (tag === 0x00ff) codec = 'AAC';
                   else if (tag === 0x2000) codec = 'AC-3';
-                  else if (tag === 0x0001) codec = 'PCM';
+                  else if (tag === 0x2001) codec = 'DTS';
+                  else if ([0x0160, 0x0161, 0x0162, 0x0163].includes(tag)) codec = 'WMA';
+                  else if (tag === 0x0001 || tag === 0x0003 || tag === 0xfffe) codec = 'PCM';
                 }
                 strhPos += 8 + hSize + (hSize % 2); // Word aligned
               }
@@ -852,9 +954,24 @@ async function parseMpegTsAudioTracks(file: File): Promise<DetectedAudioTrack[]>
             let codec = '';
             if (streamType === 0x03 || streamType === 0x04) codec = 'MP3';
             else if (streamType === 0x0f || streamType === 0x11) codec = 'AAC';
+            else if (streamType === 0x80) codec = 'PCM';
             else if (streamType === 0x81) codec = 'AC-3';
+            else if (streamType === 0x83) codec = 'TrueHD';
             else if (streamType === 0x87) codec = 'E-AC-3';
             else if (streamType === 0x82 || streamType === 0x85 || streamType === 0x86) codec = 'DTS';
+            else if (streamType === 0x06 && esInfoLen > 0) {
+              // DVB PES private data descriptors for AC-3 (0x6A), E-AC-3 (0x7A), DTS (0x7B/0x7D)
+              let dPos = esPos + 5;
+              const dEnd = Math.min(esPos + 5 + esInfoLen, esEnd, bytes.length);
+              while (dPos + 2 <= dEnd) {
+                const dTag = bytes[dPos];
+                const dLen = bytes[dPos + 1];
+                if (dTag === 0x6a) { codec = 'AC-3'; break; }
+                if (dTag === 0x7a) { codec = 'E-AC-3'; break; }
+                if (dTag === 0x7b || dTag === 0x7d) { codec = 'DTS'; break; }
+                dPos += 2 + dLen;
+              }
+            }
 
             if (codec && !audioPids.has(elemPid)) {
               audioPids.set(elemPid, { streamType, codec });
@@ -992,23 +1109,42 @@ function isMpegTsSignature(buffer: ArrayBuffer): boolean {
 // 6. MP4 AAC Audio Track Extractor
 // ==========================================
 
+function makeMp4Box(type: string, payloads: Uint8Array[]): Uint8Array {
+  let totalSize = 8;
+  for (const p of payloads) totalSize += p.byteLength;
+  const out = new Uint8Array(totalSize);
+  const v = new DataView(out.buffer);
+  v.setUint32(0, totalSize);
+  for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+  let offset = 8;
+  for (const p of payloads) {
+    out.set(p, offset);
+    offset += p.byteLength;
+  }
+  return out;
+}
+
 /**
- * Extracts an embedded AAC audio track from an MP4 file container into a playable audio/aac Blob.
- * Prepends ADTS headers to raw AAC samples, allowing standard HTML5 <audio> to play any
- * embedded secondary track directly in lockstep with the primary video.
+ * Extracts an embedded AAC audio track from an MP4/MOV file container into a 100% seekable
+ * ISO-BMFF `audio/mp4` (M4A) Blob URL using zero-copy Blob slices and a rebuilt `moov` seek table.
+ * Preserves exact `stts` sample durations, `edts` edit-list A/V sync, and `stco`/`co64` chunk offsets
+ * so backward/forward seeking (`-10s` / `+10s` / scrubbing) is instant and sample-accurate.
  */
 export async function extractMp4AudioTrack(file: File, trackId: number): Promise<string | null> {
   try {
     const moovSlice = await findAndReadMp4Moov(file);
     if (!moovSlice) return null;
 
+    const moovRawBytes = new Uint8Array(moovSlice);
     const view = new DataView(moovSlice);
     const rootBoxes = scanMp4Boxes(view, 0, moovSlice.byteLength);
     const moov = rootBoxes.find(b => b.type === 'moov');
     const mStart = moov ? moov.start : 8;
     const mEnd = moov ? moov.end : moovSlice.byteLength;
 
-    const trakBoxes = scanMp4Boxes(view, mStart, mEnd).filter(b => b.type === 'trak');
+    const moovChildren = scanMp4Boxes(view, mStart, mEnd);
+    const mvhd = moovChildren.find(b => b.type === 'mvhd');
+    const trakBoxes = moovChildren.filter(b => b.type === 'trak');
     let targetTrak: Mp4Box | null = null;
     let fallbackTrak: Mp4Box | null = null;
 
@@ -1039,76 +1175,53 @@ export async function extractMp4AudioTrack(file: File, trackId: number): Promise
     if (!trakToExtract) return null;
 
     const trakChildren = scanMp4Boxes(view, trakToExtract.start, trakToExtract.end);
+    const tkhd = trakChildren.find(b => b.type === 'tkhd');
+    const edts = trakChildren.find(b => b.type === 'edts');
     const mdia = trakChildren.find(b => b.type === 'mdia');
-    if (!mdia) return null;
+    if (!tkhd || !mdia) return null;
     const mdiaChildren = scanMp4Boxes(view, mdia.start, mdia.end);
+    const mdhd = mdiaChildren.find(b => b.type === 'mdhd');
+    const hdlr = mdiaChildren.find(b => b.type === 'hdlr');
     const minf = mdiaChildren.find(b => b.type === 'minf');
-    if (!minf) return null;
+    if (!mdhd || !hdlr || !minf) return null;
     const minfChildren = scanMp4Boxes(view, minf.start, minf.end);
+    const smhd = minfChildren.find(b => b.type === 'smhd');
+    const dinf = minfChildren.find(b => b.type === 'dinf');
     const stbl = minfChildren.find(b => b.type === 'stbl');
-    if (!stbl) return null;
+    if (!dinf || !stbl) return null;
     const stblChildren = scanMp4Boxes(view, stbl.start, stbl.end);
 
     const stsd = stblChildren.find(b => b.type === 'stsd');
+    const stts = stblChildren.find(b => b.type === 'stts');
+    const ctts = stblChildren.find(b => b.type === 'ctts');
     const stsz = stblChildren.find(b => b.type === 'stsz');
     const stco = stblChildren.find(b => b.type === 'stco' || b.type === 'co64');
     const stsc = stblChildren.find(b => b.type === 'stsc');
+    const extraSampleGroupBoxes = stblChildren.filter(b => b.type === 'sgpd' || b.type === 'sbgp');
 
-    if (!stsd || !stsz || !stco || !stsc) return null;
+    if (!stsd || !stts || !stsz || !stco || !stsc) return null;
 
-    let isAac = false;
-    let profile = 2; // AAC LC
-    let freqIndex = 4; // 44100 Hz
-    let channelConfig = 2; // Stereo
-
-    for (let i = stsd.start; i < stsd.end - 4; i++) {
-      if (
-        view.getUint8(i) === 0x6d &&
-        view.getUint8(i + 1) === 0x70 &&
-        view.getUint8(i + 2) === 0x34 &&
-        view.getUint8(i + 3) === 0x61
-      ) {
-        isAac = true;
-        break;
+    let stsdFourcc = '';
+    if (stsd.start + 16 <= stsd.end) {
+      for (let i = 0; i < 4; i++) {
+        stsdFourcc += String.fromCharCode(view.getUint8(stsd.start + 12 + i));
       }
     }
+    const isAac = stsdFourcc === 'mp4a' && !isMp4aMp3InStsd(view, stsd.start, stsd.end);
 
     if (!isAac) return null;
-
-    // Try to find AudioSpecificConfig inside esds
-    for (let i = stsd.start; i < stsd.end - 6; i++) {
-      if (
-        view.getUint8(i) === 0x65 &&
-        view.getUint8(i + 1) === 0x73 &&
-        view.getUint8(i + 2) === 0x64 &&
-        view.getUint8(i + 3) === 0x73
-      ) {
-        for (let j = i + 8; j < Math.min(stsd.end - 2, i + 64); j++) {
-          if (view.getUint8(j) === 0x05) {
-            const ascLen = view.getUint8(j + 1);
-            if (ascLen >= 2) {
-              const b0 = view.getUint8(j + 2);
-              const b1 = view.getUint8(j + 3);
-              profile = (b0 >> 3) & 0x1f || 2;
-              freqIndex = ((b0 & 0x07) << 1) | ((b1 >> 7) & 0x01);
-              channelConfig = (b1 >> 3) & 0x0f || 2;
-              break;
-            }
-          }
-        }
-        break;
-      }
-    }
 
     // Read stsz (sample sizes)
     const stszSampleSize = view.getUint32(stsz.start + 4);
     const sampleCount = view.getUint32(stsz.start + 8);
+    if (sampleCount === 0) return null;
     const sampleSizes: number[] = new Array(sampleCount);
     if (stszSampleSize !== 0) {
       sampleSizes.fill(stszSampleSize);
     } else {
       let sPos = stsz.start + 12;
       for (let i = 0; i < sampleCount; i++) {
+        if (sPos + 4 > stsz.end) return null;
         sampleSizes[i] = view.getUint32(sPos);
         sPos += 4;
       }
@@ -1117,9 +1230,11 @@ export async function extractMp4AudioTrack(file: File, trackId: number): Promise
     // Read stco/co64 (chunk offsets)
     const isCo64 = stco.type === 'co64';
     const chunkCount = view.getUint32(stco.start + 4);
+    if (chunkCount === 0) return null;
     const chunkOffsets: number[] = new Array(chunkCount);
     let cPos = stco.start + 8;
     for (let i = 0; i < chunkCount; i++) {
+      if (cPos + (isCo64 ? 8 : 4) > stco.end) return null;
       chunkOffsets[i] = isCo64
         ? Number(view.getBigUint64(cPos))
         : view.getUint32(cPos);
@@ -1128,10 +1243,12 @@ export async function extractMp4AudioTrack(file: File, trackId: number): Promise
 
     // Read stsc (sample to chunk)
     const stscCount = view.getUint32(stsc.start + 4);
+    if (stscCount === 0) return null;
     interface StscEntry { firstChunk: number; samplesPerChunk: number }
     const stscEntries: StscEntry[] = new Array(stscCount);
     let scPos = stsc.start + 8;
     for (let i = 0; i < stscCount; i++) {
+      if (scPos + 12 > stsc.end) return null;
       stscEntries[i] = {
         firstChunk: view.getUint32(scPos),
         samplesPerChunk: view.getUint32(scPos + 4)
@@ -1139,62 +1256,147 @@ export async function extractMp4AudioTrack(file: File, trackId: number): Promise
       scPos += 12;
     }
 
-    // Calculate samples per chunk
-    const samplesPerChunk: number[] = new Array(chunkCount);
+    // Calculate samples and byte length per chunk + collect zero-copy Blob slices
+    const chunkByteLens: number[] = new Array(chunkCount);
+    const audioChunkBlobs: BlobPart[] = [];
     let stscIdx = 0;
-    for (let c = 1; c <= chunkCount; c++) {
-      if (stscIdx + 1 < stscCount && c >= stscEntries[stscIdx + 1].firstChunk) {
-        stscIdx++;
-      }
-      samplesPerChunk[c - 1] = stscEntries[stscIdx].samplesPerChunk;
-    }
-
-    // Reconstruct AAC stream with ADTS headers
     let sampleIdx = 0;
-    const aacChunks: BlobPart[] = [];
+    let totalAudioBytes = 0;
 
     for (let c = 0; c < chunkCount; c++) {
-      const cOffset = chunkOffsets[c];
-      const countInChunk = samplesPerChunk[c];
-      let chunkByteLen = 0;
-      for (let s = 0; s < countInChunk && sampleIdx + s < sampleCount; s++) {
-        chunkByteLen += sampleSizes[sampleIdx + s];
+      const chunkOneBased = c + 1;
+      while (stscIdx + 1 < stscCount && chunkOneBased >= stscEntries[stscIdx + 1].firstChunk) {
+        stscIdx++;
       }
-
-      if (chunkByteLen === 0) continue;
-
-      const rawChunkSlice = await file.slice(cOffset, cOffset + chunkByteLen).arrayBuffer();
-      const rawChunkBytes = new Uint8Array(rawChunkSlice);
-
-      const adtsChunkBuffer = new Uint8Array(chunkByteLen + countInChunk * 7);
-      let readOffset = 0;
-      let writeOffset = 0;
-
+      const countInChunk = stscEntries[stscIdx].samplesPerChunk;
+      let chunkByteLen = 0;
       for (let s = 0; s < countInChunk && sampleIdx < sampleCount; s++) {
-        const sSize = sampleSizes[sampleIdx];
-        const packetLen = sSize + 7;
-
-        // ADTS Header (7 bytes)
-        adtsChunkBuffer[writeOffset] = 0xff;
-        adtsChunkBuffer[writeOffset + 1] = 0xf1;
-        adtsChunkBuffer[writeOffset + 2] = ((profile - 1) << 6) | (freqIndex << 2) | (channelConfig >> 2);
-        adtsChunkBuffer[writeOffset + 3] = ((channelConfig & 3) << 6) | (packetLen >> 11);
-        adtsChunkBuffer[writeOffset + 4] = (packetLen >> 3) & 0xff;
-        adtsChunkBuffer[writeOffset + 5] = ((packetLen & 7) << 5) | 0x1f;
-        adtsChunkBuffer[writeOffset + 6] = 0xfc;
-        writeOffset += 7;
-
-        adtsChunkBuffer.set(rawChunkBytes.subarray(readOffset, readOffset + sSize), writeOffset);
-        writeOffset += sSize;
-        readOffset += sSize;
+        chunkByteLen += sampleSizes[sampleIdx];
         sampleIdx++;
       }
-
-      aacChunks.push(adtsChunkBuffer);
+      chunkByteLens[c] = chunkByteLen;
+      if (chunkByteLen > 0) {
+        const cOffset = chunkOffsets[c];
+        if (cOffset < 0 || cOffset + chunkByteLen > file.size) {
+          return null;
+        }
+        audioChunkBlobs.push(file.slice(cOffset, cOffset + chunkByteLen));
+        totalAudioBytes += chunkByteLen;
+      }
     }
 
-    const aacBlob = new Blob(aacChunks, { type: 'audio/aac' });
-    return URL.createObjectURL(aacBlob);
+    if (totalAudioBytes === 0 || !mvhd) return null;
+
+    // Build ftyp box (28 bytes: M4A / isom / iso2 / mp41)
+    const ftypPayload = new Uint8Array(20);
+    const ftypView = new DataView(ftypPayload.buffer);
+    ['M', '4', 'A', ' '].forEach((ch, idx) => { ftypPayload[idx] = ch.charCodeAt(0); });
+    ftypView.setUint32(4, 512);
+    ['i', 's', 'o', 'm', 'i', 's', 'o', '2', 'm', 'p', '4', '1'].forEach((ch, idx) => {
+      ftypPayload[8 + idx] = ch.charCodeAt(0);
+    });
+    const ftypBox = makeMp4Box('ftyp', [ftypPayload]);
+
+    const sliceRawBox = (box: Mp4Box): Uint8Array =>
+      moovRawBytes.subarray(box.end - box.size, box.end);
+
+    const mvhdRaw = sliceRawBox(mvhd);
+    // Ensure extracted audio track is marked enabled + in_movie (0x000003), clears alternate_group,
+    // and enforces full volume (0x0100 = 1.0) so muted secondary alternate tracks always play!
+    const tkhdCopy = new Uint8Array(tkhd.size);
+    tkhdCopy.set(sliceRawBox(tkhd));
+    const tkhdHdrLen = tkhd.start - (tkhd.end - tkhd.size);
+    if (tkhdHdrLen + 4 <= tkhdCopy.byteLength) {
+      tkhdCopy[tkhdHdrLen + 3] |= 0x03;
+      const tkhdVer = tkhdCopy[tkhdHdrLen];
+      const altGrpOffset = tkhdHdrLen + (tkhdVer === 0 ? 34 : 46);
+      const volOffset = tkhdHdrLen + (tkhdVer === 0 ? 36 : 48);
+      if (altGrpOffset + 2 <= tkhdCopy.byteLength) {
+        tkhdCopy[altGrpOffset] = 0;
+        tkhdCopy[altGrpOffset + 1] = 0;
+      }
+      if (volOffset + 2 <= tkhdCopy.byteLength) {
+        tkhdCopy[volOffset] = 0x01;
+        tkhdCopy[volOffset + 1] = 0x00;
+      }
+    }
+
+    const edtsRaw = edts ? sliceRawBox(edts) : null;
+    const mdhdRaw = sliceRawBox(mdhd);
+    const hdlrRaw = sliceRawBox(hdlr);
+    const smhdRaw = smhd
+      ? sliceRawBox(smhd)
+      : makeMp4Box('smhd', [new Uint8Array(8)]);
+    const dinfRaw = sliceRawBox(dinf);
+
+    const stblFixedBoxes: Uint8Array[] = [
+      sliceRawBox(stsd),
+      sliceRawBox(stts),
+      ...(ctts ? [sliceRawBox(ctts)] : []),
+      sliceRawBox(stsc),
+      sliceRawBox(stsz),
+      ...extraSampleGroupBoxes.map(sliceRawBox)
+    ];
+
+    const useCo64Out = totalAudioBytes + moovSlice.byteLength + 4096 > 0xffffffff;
+    const stcoBoxSize = 16 + chunkCount * (useCo64Out ? 8 : 4);
+    const stblFixedBytes = stblFixedBoxes.reduce((acc, b) => acc + b.byteLength, 0);
+    const stblSize = 8 + stblFixedBytes + stcoBoxSize;
+    const minfSize = 8 + smhdRaw.byteLength + dinfRaw.byteLength + stblSize;
+    const mdiaSize = 8 + mdhdRaw.byteLength + hdlrRaw.byteLength + minfSize;
+    const trakSize = 8 + tkhdCopy.byteLength + (edtsRaw ? edtsRaw.byteLength : 0) + mdiaSize;
+    const expectedMoovSize = 8 + mvhdRaw.byteLength + trakSize;
+
+    const useExtendedMdat = 8 + totalAudioBytes > 0xffffffff;
+    const mdatHeaderSize = useExtendedMdat ? 16 : 8;
+    const mdatPayloadStart = ftypBox.byteLength + expectedMoovSize + mdatHeaderSize;
+
+    // Build updated stco / co64 chunk offset table pointing directly into our contiguous mdat
+    const stcoPayload = new Uint8Array(8 + chunkCount * (useCo64Out ? 8 : 4));
+    const stcoOutView = new DataView(stcoPayload.buffer);
+    stcoOutView.setUint32(0, 0); // version 0, flags 0
+    stcoOutView.setUint32(4, chunkCount);
+    let runningAudioOffset = 0;
+    let outPos = 8;
+    for (let c = 0; c < chunkCount; c++) {
+      const newOffset = mdatPayloadStart + runningAudioOffset;
+      if (useCo64Out) {
+        stcoOutView.setBigUint64(outPos, BigInt(newOffset));
+        outPos += 8;
+      } else {
+        stcoOutView.setUint32(outPos, newOffset);
+        outPos += 4;
+      }
+      runningAudioOffset += chunkByteLens[c];
+    }
+    const newStcoBox = makeMp4Box(useCo64Out ? 'co64' : 'stco', [stcoPayload]);
+
+    const stblBox = makeMp4Box('stbl', [...stblFixedBoxes, newStcoBox]);
+    const minfBox = makeMp4Box('minf', [smhdRaw, dinfRaw, stblBox]);
+    const mdiaBox = makeMp4Box('mdia', [mdhdRaw, hdlrRaw, minfBox]);
+    const trakBox = makeMp4Box('trak', edtsRaw ? [tkhdCopy, edtsRaw, mdiaBox] : [tkhdCopy, mdiaBox]);
+    const moovBox = makeMp4Box('moov', [mvhdRaw, trakBox]);
+
+    if (moovBox.byteLength !== expectedMoovSize) {
+      console.warn('[MediaMetadata] MP4 audio moov size mismatch:', moovBox.byteLength, expectedMoovSize);
+      return null;
+    }
+
+    const mdatHeader = new Uint8Array(mdatHeaderSize);
+    const mdatView = new DataView(mdatHeader.buffer);
+    if (useExtendedMdat) {
+      mdatView.setUint32(0, 1);
+      ['m', 'd', 'a', 't'].forEach((ch, idx) => { mdatHeader[4 + idx] = ch.charCodeAt(0); });
+      mdatView.setBigUint64(8, BigInt(16 + totalAudioBytes));
+    } else {
+      mdatView.setUint32(0, 8 + totalAudioBytes);
+      ['m', 'd', 'a', 't'].forEach((ch, idx) => { mdatHeader[4 + idx] = ch.charCodeAt(0); });
+    }
+
+    const m4aBlob = new Blob([ftypBox as BlobPart, moovBox as BlobPart, mdatHeader as BlobPart, ...audioChunkBlobs], {
+      type: 'audio/mp4'
+    });
+    return URL.createObjectURL(m4aBlob);
   } catch (err) {
     console.warn('[MediaMetadata] Failed to extract AAC audio track from MP4:', err);
     return null;
@@ -2112,18 +2314,18 @@ export function isAudioCodecSupportedByBrowser(codec: string, container?: string
     return v.canPlayType(isEac3 ? 'audio/mp4; codecs="ec-3"' : 'audio/mp4; codecs="ac-3"') === 'probably';
   }
 
-  if (c.includes('DTS') || c.includes('TRUEHD') || c.includes('MLP') || c.includes('WMA') || c.includes('AMR') || c.includes('MP2') || c.includes('APE')) {
+  if (c.includes('DTS') || c.includes('TRUEHD') || c.includes('MLP') || c.includes('WMA') || c.includes('AMR') || c.includes('MP2') || c.includes('MP1') || c.includes('AC-4') || c.includes('AC4') || c.includes('APE')) {
     return false;
   }
 
-  if (!v) return ['AAC', 'MP3', 'OPUS', 'VORBIS', 'FLAC', 'PCM'].some(k => c.includes(k));
+  if (!v) return ['AAC', 'MP3', 'OPUS', 'VORBIS', 'FLAC'].some(k => c.includes(k));
 
   if (c.includes('AAC')) return v.canPlayType('audio/mp4; codecs="mp4a.40.2"') !== '';
   if (c.includes('MP3') || c.includes('MPEG/L3')) return v.canPlayType('audio/mpeg') !== '';
   if (c.includes('OPUS')) return v.canPlayType('audio/webm; codecs="opus"') !== '';
   if (c.includes('VORBIS')) return v.canPlayType('audio/webm; codecs="vorbis"') !== '';
   if (c.includes('FLAC')) return v.canPlayType('audio/flac') !== '' || v.canPlayType('audio/ogg; codecs="flac"') !== '';
-  if (c.includes('PCM') || c.includes('WAV')) return v.canPlayType('audio/wav; codecs="1"') !== '';
+  if (c.includes('PCM') || c.includes('WAV')) return !isMkvOrNonMp4 && v.canPlayType('audio/wav; codecs="1"') !== '';
   if (c.includes('ALAC')) return !isMkvOrNonMp4 && v.canPlayType('audio/mp4; codecs="alac"') === 'probably';
   return false;
 }
@@ -2461,7 +2663,7 @@ function parseMatroskaFullTracks(buffer: ArrayBuffer): {
 
 async function parseAviVideoCodec(file: File): Promise<DetectedVideoTrack[]> {
   try {
-    const slice = await file.slice(0, Math.min(file.size, 2 * 1024 * 1024)).arrayBuffer();
+    const slice = await getAviHeaderSlice(file);
     const view = new DataView(slice);
     const bytes = new Uint8Array(slice);
     const tracks: DetectedVideoTrack[] = [];

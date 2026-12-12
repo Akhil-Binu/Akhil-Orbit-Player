@@ -186,6 +186,21 @@ export default function App() {
     } catch (e) {
       console.error('Error loading completion states', e);
     }
+
+    // Proactively warm FFmpeg WASM core + 1 standby worker in idle background
+    // when the loaded course contains MKV/AVI/TS/WMV or exotic audio formats.
+    const needsCodecPrewarm = courseData.flatLessons.some((l) => {
+      const ext = l.name.split('.').pop()?.toLowerCase() || '';
+      return [
+        'mkv', 'avi', 'wmv', 'flv', 'ts', 'm2ts', 'mts', 'vob', 'mpg', 'mpeg', 'rmvb', 'divx',
+        'wma', 'ac3', 'eac3', 'dts', 'alac', 'aiff', 'aif', 'ape', 'wv', 'amr', 'mka', 'caf', 'mp2', 'spx'
+      ].includes(ext);
+    });
+    if (needsCodecPrewarm) {
+      import('./utils/codecEngine')
+        .then(({ prewarmFFmpegCore }) => prewarmFFmpegCore(true))
+        .catch(() => {});
+    }
   }, [courseData]);
 
   // Sync bookmarks for active lesson
@@ -321,6 +336,7 @@ export default function App() {
         if (needsAudioTranscode) {
           setCurrentFileObject(fileObj);
           setCurrentLesson(lesson);
+          setIsLoading(false);
           setAudioTranscodeProgress({
             stage: 'loading-core',
             progress: 5,
@@ -328,14 +344,25 @@ export default function App() {
           });
           try {
             const { transcodeUniversalAudioFile } = await import('./utils/codecEngine');
-            const decodedUrl = await transcodeUniversalAudioFile(fileObj, (p) => setAudioTranscodeProgress(p));
+            const decodedUrl = await transcodeUniversalAudioFile(fileObj, (p) => {
+              if (requestId === loadLessonRequestIdRef.current) {
+                setAudioTranscodeProgress(p);
+              }
+            });
+            if (requestId !== loadLessonRequestIdRef.current) {
+              URL.revokeObjectURL(decodedUrl);
+              return;
+            }
             setCurrentContentUrl(decodedUrl);
             setIsAudioTranscoded(true);
           } catch (err) {
+            if (requestId !== loadLessonRequestIdRef.current) return;
             console.warn('Universal audio transcode failed, falling back to raw URL:', err);
             setCurrentContentUrl(URL.createObjectURL(fileObj));
           } finally {
-            setAudioTranscodeProgress(null);
+            if (requestId === loadLessonRequestIdRef.current) {
+              setAudioTranscodeProgress(null);
+            }
           }
           return;
         }
@@ -345,10 +372,12 @@ export default function App() {
           URL.revokeObjectURL(url);
           return;
         }
-        // Atomically bind fileObj, URL, and lesson together so VideoPlayer never mounts with fileObj=null!
+        // Atomically bind fileObj, URL, and lesson together and clear spinner immediately so
+        // VideoPlayer mounts & starts audio/video loading without waiting on companion files!
         setCurrentFileObject(fileObj);
         setCurrentContentUrl(url);
         setCurrentLesson(lesson);
+        setIsLoading(false);
 
         // Load subtitle tracks if video (supports .vtt, .srt, .ass, .ssa, .sbv, .sub, .lrc with auto encoding detection)
         if (lesson.type === 'video' && lesson.subtitles && lesson.subtitles.length > 0) {
@@ -496,11 +525,7 @@ export default function App() {
   };
 
   const handleSeek = (timestamp: number) => {
-    const video = document.querySelector('video');
-    if (video) {
-      video.currentTime = timestamp;
-      video.play().catch(err => console.log('Playback resume error:', err));
-    }
+    window.dispatchEvent(new CustomEvent('orbit:seek-to', { detail: { timestamp, play: true } }));
   };
 
   // Handle Directory selection via File System Access API

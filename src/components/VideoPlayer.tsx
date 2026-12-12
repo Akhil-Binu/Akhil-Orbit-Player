@@ -39,6 +39,8 @@ import {
   extractUniversalSubtitleTrack,
   remuxOrTranscodeVideo,
   cancelActiveCodecJob,
+  prewarmFFmpegCore,
+  canStreamCopyAudioCodec,
   StreamingAudioBridge,
   isStreamingAudioBridgeSupported,
   type CodecJobProgress,
@@ -113,6 +115,7 @@ export interface AudioTrackOption {
   embeddedIndex?: number;
   trackId?: number;
   codec?: string;
+  channels?: number;
 }
 
 export interface VideoBookmark {
@@ -249,6 +252,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const [subtitleCuesVersion, setSubtitleCuesVersion] = useState(0);
   const subtitleFileInputRef = useRef<HTMLInputElement>(null);
   const customSubtitleBlobUrlsRef = useRef<Set<string>>(new Set());
+  const ownedAudioBlobUrlsRef = useRef<Set<string>>(new Set());
   const parsedCuesCacheRef = useRef<Map<string, ParsedSubtitleCue[]>>(new Map());
   const activeParsedCuesRef = useRef<ParsedSubtitleCue[]>([]);
   const lastRenderedCueTextsRef = useRef<string[]>([]);
@@ -302,7 +306,19 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     ((targetFile: File, streamIndex: number, codecHint: string | undefined, sessionId: number, trackKey?: string) => Promise<void>) | null
   >(null);
   const activeLessonSessionRef = useRef<number>(0);
+  const audioBridgeSessionRef = useRef<number>(0);
+  const audioSwitchSeqRef = useRef<number>(0);
+  const activeAudioSourceMetaRef = useRef<{
+    trackId: string;
+    streamIndex: number;
+    codec?: string;
+    isEmbedded?: boolean;
+    isStreamingBridge: boolean;
+  } | null>(null);
+  const lastEscalatedAudioSrcRef = useRef<string>('');
+  const audioBridgeRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hasAttemptedFallbackRef = useRef<boolean>(false);
+  const videoFallbackStageRef = useRef<'none' | 'remux' | 'transcode'>('none');
 
   // Network Streaming States (HLS / MPEG-DASH / Live IPTV / Adaptive Bitrate)
   const [qualityLevels, setQualityLevels] = useState<Array<{ index: number; label: string; height?: number; bitrate?: number }>>([]);
@@ -335,6 +351,19 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const backgroundAudioOnlyRef = useRef(false);
   const browserPausedVideoInBackgroundRef = useRef(false);
   const suppressNextAudioResyncRef = useRef(false);
+  const [isWaitingForAudioSeek, setIsWaitingForAudioSeek] = useState(false);
+  const [audioTelemetry, setAudioTelemetry] = useState<{
+    mode: 'native' | 'bridged';
+    playing: boolean;
+    muted: boolean;
+    readyState: number;
+    driftMs: number;
+  } | null>(null);
+  const waitingForAudioSeekRef = useRef(false);
+  const audioSeekWatchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isTransitioningPlayRef = useRef(false);
+  const playTransitionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const seekToTimeRef = useRef<(targetTime: number, opts?: { ensurePlaying?: boolean }) => void>(() => {});
 
   useEffect(() => { volumeRef.current = volume; }, [volume]);
   useEffect(() => { isMutedRef.current = isMuted; }, [isMuted]);
@@ -413,19 +442,19 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
   const resumeKey = `resume_${courseId}_${lessonPath}`;
 
-  // Snap target time past tiny (~21ms) AAC encoder priming offset in MSE buffered ranges
+  // Snap target time past tiny (~21ms) AAC encoder priming offset or chunk-seam micro-gaps in MSE buffered ranges
   const snapAudioTimeToBuffered = useCallback((audioEl: HTMLAudioElement, targetTime: number): number => {
     try {
       const b = audioEl.buffered;
       for (let i = 0; i < b.length; i++) {
         const start = b.start(i);
         const end = b.end(i);
-        if (targetTime >= start && targetTime <= end) {
+        if (targetTime >= start && targetTime <= end - 0.01) {
           return targetTime;
         }
-        // If targetTime is just slightly before the start of a buffered range (e.g. 0.000 vs 0.021 AAC priming)
-        if (targetTime < start && start - targetTime <= 0.25) {
-          return start + 0.005;
+        // If targetTime is just slightly before the start of a buffered range (e.g. 0.000 vs 0.021 AAC priming or seam)
+        if (targetTime < start && start - targetTime <= 0.3) {
+          return Math.min(end, start + 0.005);
         }
       }
     } catch {
@@ -434,8 +463,73 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     return targetTime;
   }, []);
 
+  const isStrictlyInsideAudioBuffered = useCallback((audioEl: HTMLAudioElement, targetTime: number): boolean => {
+    try {
+      const b = audioEl.buffered;
+      for (let i = 0; i < b.length; i++) {
+        if (targetTime >= b.start(i) && targetTime <= b.end(i) - 0.01) {
+          return true;
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return false;
+  }, []);
+
+  const isAudioElementTimeBuffered = useCallback((audioEl: HTMLAudioElement, targetTime: number): boolean => {
+    try {
+      const b = audioEl.buffered;
+      for (let i = 0; i < b.length; i++) {
+        const start = b.start(i);
+        const end = b.end(i);
+        if (targetTime >= start - 0.25 && targetTime <= end - 0.03) {
+          return true;
+        }
+        if (
+          Number.isFinite(audioEl.duration) &&
+          audioEl.duration > 0 &&
+          targetTime >= audioEl.duration - 0.25 &&
+          end >= audioEl.duration - 0.35 &&
+          targetTime >= start - 0.25
+        ) {
+          return true;
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return false;
+  }, []);
+
+  const clearAudioSeekWait = useCallback(() => {
+    waitingForAudioSeekRef.current = false;
+    setIsWaitingForAudioSeek(false);
+    if (audioSeekWatchdogRef.current) {
+      clearTimeout(audioSeekWatchdogRef.current);
+      audioSeekWatchdogRef.current = null;
+    }
+  }, []);
+
+  const markPlayTransition = useCallback(() => {
+    isTransitioningPlayRef.current = true;
+    if (playTransitionTimerRef.current) {
+      clearTimeout(playTransitionTimerRef.current);
+    }
+    playTransitionTimerRef.current = setTimeout(() => {
+      isTransitioningPlayRef.current = false;
+      playTransitionTimerRef.current = null;
+    }, 350);
+  }, []);
+
   // Helper to cleanly tear down real-time StreamingAudioBridge
   const destroyStreamingAudioBridge = useCallback(() => {
+    audioBridgeSessionRef.current += 1;
+    if (audioBridgeRetryTimerRef.current) {
+      clearTimeout(audioBridgeRetryTimerRef.current);
+      audioBridgeRetryTimerRef.current = null;
+    }
+    clearAudioSeekWait();
     if (streamingAudioBridgeRef.current) {
       try {
         streamingAudioBridgeRef.current.destroy();
@@ -447,7 +541,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     setStreamingAudioStatus(null);
     setStreamingAudioUrl(null);
     setStreamingAudioTrackKey(null);
-  }, []);
+  }, [clearAudioSeekWait]);
 
   // Helper to cleanly tear down mpegts.js, hls.js, and dash.js instances
   const destroyMpegtsPlayer = useCallback(() => {
@@ -517,11 +611,17 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             : 'Universal Engine: H.264 + AAC Transcode Ready'
       );
       setTimeout(() => setResumeNotice(''), 4000);
-    } catch (err: any) {
+    } catch (err: unknown) {
       if (sessionId !== activeLessonSessionRef.current) return;
       console.error('[VideoPlayer] Universal codec conversion failed:', err);
       setCodecJobProgress(null);
-      setCodecError(err?.message || 'Universal Codec Engine encountered an error decoding this file.');
+      const errMsg =
+        err instanceof Error
+          ? err.message
+          : typeof err === 'string' && err.trim()
+            ? err.trim()
+            : 'Universal Codec Engine encountered an error decoding this file.';
+      setCodecError(errMsg);
     }
   }, [destroyMpegtsPlayer, destroyStreamingAudioBridge]);
 
@@ -535,6 +635,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   ) => {
     lastAudioBridgeParamsRef.current = { file: targetFile, streamIndex, codecHint, trackKey };
     destroyStreamingAudioBridge();
+    const bridgeId = audioBridgeSessionRef.current;
 
     // Use Real-Time Chunked MSE StreamingAudioBridge whenever MSE is supported!
     // Starts E-AC-3 (DDP 5.1) / AC-3 / DTS / TrueHD audio in < 1 second instead of waiting for full-file decode!
@@ -545,14 +646,38 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       setActiveEngine('ffmpeg-audio-bridge');
       setAudioBridgeProgress(null);
 
+      // Start decoding directly at the saved resume position if video hasn't loaded metadata yet,
+      // avoiding a wasted 0:00 decode + immediate worker recycle when resuming a lecture/movie!
+      let initialPlayhead = videoRef.current?.currentTime || 0;
+      if (initialPlayhead < 1 && trackKey === 'default') {
+        try {
+          const savedResume = parseFloat(localStorage.getItem(resumeKey) || '0');
+          if (
+            Number.isFinite(savedResume) &&
+            savedResume > 2 &&
+            (!Number.isFinite(currentVideoDuration) || currentVideoDuration <= 0 || savedResume < currentVideoDuration - 5)
+          ) {
+            initialPlayhead = savedResume;
+          }
+        } catch {
+          // ignore
+        }
+      }
+
       const bridge = new StreamingAudioBridge({
         file: targetFile,
         audioStreamIndex: streamIndex,
         codecLabel: codecHint || 'E-AC-3',
-        initialTimeSec: videoRef.current?.currentTime || 0,
+        initialTimeSec: initialPlayhead,
         totalDurationSec: Number.isFinite(currentVideoDuration) && currentVideoDuration > 0 ? currentVideoDuration : 0,
         onStatus: (status) => {
-          if (sessionId !== activeLessonSessionRef.current) return;
+          if (
+            sessionId !== activeLessonSessionRef.current ||
+            bridgeId !== audioBridgeSessionRef.current ||
+            streamingAudioBridgeRef.current !== bridge
+          ) {
+            return;
+          }
           if (status.state === 'ready') {
             audioBridgeAutoRetryRef.current = 0;
             setStreamingAudioStatus(status);
@@ -562,8 +687,17 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             audioBridgeAutoRetryRef.current += 1;
             const retryAttempt = audioBridgeAutoRetryRef.current;
             console.warn(`[VideoPlayer] Silent audio bridge auto-retry #${retryAttempt}...`);
-            setTimeout(() => {
-              if (sessionId !== activeLessonSessionRef.current) return;
+            if (audioBridgeRetryTimerRef.current) {
+              clearTimeout(audioBridgeRetryTimerRef.current);
+            }
+            audioBridgeRetryTimerRef.current = setTimeout(() => {
+              audioBridgeRetryTimerRef.current = null;
+              if (
+                sessionId !== activeLessonSessionRef.current ||
+                bridgeId !== audioBridgeSessionRef.current
+              ) {
+                return;
+              }
               runUniversalAudioBridgeRef.current?.(targetFile, streamIndex, codecHint, sessionId, trackKey);
             }, 1500);
             return;
@@ -571,7 +705,13 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           setStreamingAudioStatus(status);
         },
         onChunkReady: (chunkStart, chunkEnd) => {
-          if (sessionId !== activeLessonSessionRef.current) return;
+          if (
+            sessionId !== activeLessonSessionRef.current ||
+            bridgeId !== audioBridgeSessionRef.current ||
+            streamingAudioBridgeRef.current !== bridge
+          ) {
+            return;
+          }
           const v = videoRef.current;
           const a = audioRef.current;
           if (!v || !a) return;
@@ -585,21 +725,36 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             a.volume = isMutedRef.current ? 0 : volumeRef.current;
             a.muted = isMutedRef.current;
             const snappedT = snapAudioTimeToBuffered(a, rawTarget);
-            if ((!isBgAudioMode && Math.abs(a.currentTime - snappedT) > 0.35) || a.paused) {
+            const wasWaitingForSeek = waitingForAudioSeekRef.current;
+            if (wasWaitingForSeek) {
+              clearAudioSeekWait();
+            }
+            if (
+              wasWaitingForSeek ||
+              (!isBgAudioMode && Math.abs(a.currentTime - snappedT) > 0.25) ||
+              (!isStrictlyInsideAudioBuffered(a, a.currentTime) && Math.abs(a.currentTime - snappedT) > 0.002) ||
+              a.paused
+            ) {
               try {
                 a.currentTime = snappedT;
               } catch {
                 // ignore
               }
             }
-            const isAwayWithAutoPause =
+            const isHiddenWithAutoPause =
               autoPauseOnBlurRef.current &&
               !isInPiPRef.current &&
               !isSecondScreenOpenRef.current &&
-              (document.hidden || document.visibilityState === 'hidden' || !document.hasFocus());
-            const shouldPlayAudio = (!v.paused || isBgAudioMode) && !userPausedRef.current;
-            if (shouldPlayAudio && a.paused && !isAwayWithAutoPause) {
-              a.play().catch(e => console.log('Streaming audio resume err:', e));
+              (document.hidden || document.visibilityState === 'hidden');
+            const shouldPlayAudio = (wasWaitingForSeek || !v.paused || isBgAudioMode) && !userPausedRef.current;
+            if (shouldPlayAudio && !isHiddenWithAutoPause) {
+              markPlayTransition();
+              if (wasWaitingForSeek && v.paused && !isBgAudioMode) {
+                v.play().then(() => setIsPlaying(true)).catch(() => {});
+              }
+              if (a.paused || wasWaitingForSeek || a.readyState < 3) {
+                a.play().catch(e => console.log('Streaming audio resume err:', e));
+              }
             }
           }
         }
@@ -607,6 +762,13 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
       streamingAudioBridgeRef.current = bridge;
       const mseUrl = bridge.start();
+      activeAudioSourceMetaRef.current = {
+        trackId: trackKey,
+        streamIndex,
+        codec: codecHint,
+        isEmbedded: true,
+        isStreamingBridge: true,
+      };
       // IMPORTANT: Store MSE URL in dedicated state so <audio> attaches it ONCE (never double-attach MediaSource!)
       setStreamingAudioTrackKey(trackKey);
       setStreamingAudioUrl(mseUrl);
@@ -635,6 +797,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         return;
       }
 
+      ownedAudioBlobUrlsRef.current.add(url);
+      activeAudioSourceMetaRef.current = {
+        trackId: trackKey,
+        streamIndex,
+        codec: codecHint,
+        isEmbedded: true,
+        isStreamingBridge: false,
+      };
       setExtractedBlobUrls(prev => ({ ...prev, [trackKey]: url }));
       setActiveEngine('ffmpeg-audio-bridge');
       setAudioBridgeProgress(null);
@@ -649,7 +819,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       console.warn('[VideoPlayer] Universal Audio Bridge failed:', err);
       setAudioBridgeProgress(null);
     }
-  }, [destroyStreamingAudioBridge, snapAudioTimeToBuffered]);
+  }, [destroyStreamingAudioBridge, snapAudioTimeToBuffered, isStrictlyInsideAudioBuffered, clearAudioSeekWait, markPlayTransition, resumeKey]);
 
   runUniversalAudioBridgeRef.current = runUniversalAudioBridge;
 
@@ -657,6 +827,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   useEffect(() => {
     const sessionId = ++activeLessonSessionRef.current;
     hasAttemptedFallbackRef.current = false;
+    videoFallbackStageRef.current = 'none';
     destroyMpegtsPlayer();
     destroyStreamingAudioBridge();
     destroyMkvSubExtractor();
@@ -967,12 +1138,27 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
     setIsScanningTracks(true);
 
+    // Pre-warm FFmpeg WASM core immediately in parallel with container inspection for formats
+    // that frequently rely on the Universal Audio Bridge / Codec Engine.
+    const extLower = fileObj.name.split('.').pop()?.toLowerCase() || '';
+    if (['mkv', 'avi', 'wmv', 'flv', 'ts', 'm2ts', 'mts', 'vob', 'mpg', 'mpeg', 'rmvb', 'divx'].includes(extLower)) {
+      prewarmFFmpegCore();
+    }
+
     inspectMediaContainer(fileObj)
       .then(async (info) => {
         if (isCancelled || sessionId !== activeLessonSessionRef.current) return;
 
         setMediaInfo(info);
         setEmbeddedSubtitles(info.subtitleTracks);
+
+        if (
+          info.recommendedEngine.startsWith('ffmpeg') ||
+          info.audioTracks.some(at => at.browserSupported === false) ||
+          info.audioTracks.length > 1
+        ) {
+          prewarmFFmpegCore();
+        }
 
         // If no companion subtitles exist and container has embedded text subtitles, pick the best default track
         // (preferring non-forced Default English -> non-forced Default -> non-forced English -> first non-forced -> 0)
@@ -1001,6 +1187,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             language: et.language,
             languageCode: et.languageCode,
             codec: et.codec,
+            channels: et.channels,
             isEmbedded: true,
             embeddedIndex: idx,
             trackId: et.trackId
@@ -1058,12 +1245,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           runUniversalAudioBridge(fileObj, 0, primaryAudio?.codec, sessionId, 'default');
         } else if (info.recommendedEngine === 'ffmpeg-remux') {
           hasAttemptedFallbackRef.current = true;
+          videoFallbackStageRef.current = 'remux';
           const primaryAudio = info.audioTracks[0];
           const preferred: RemuxTranscodeMode =
             primaryAudio && primaryAudio.browserSupported === false ? 'remux-audio-aac' : 'remux-copy';
           runUniversalVideoConversion(fileObj, preferred, sessionId);
         } else if (info.recommendedEngine === 'ffmpeg-transcode') {
           hasAttemptedFallbackRef.current = true;
+          videoFallbackStageRef.current = 'transcode';
           runUniversalVideoConversion(fileObj, 'full-transcode', sessionId);
         } else {
           setActiveEngine('native');
@@ -1085,17 +1274,27 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
   // Safety-net handler if native <video> fails to decode (e.g. HEVC 10-bit, weird profile, unsupported codec)
   const handleVideoMediaError = useCallback(() => {
-    if (!fileObj || codecJobProgress || hasAttemptedFallbackRef.current) return;
+    if (!fileObj || codecJobProgress) return;
     const v = videoRef.current;
-    if (!v || !v.error) return;
+    if (!v || !v.error || !v.currentSrc?.startsWith('blob:')) return;
     // MEDIA_ERR_DECODE (3) or MEDIA_ERR_SRC_NOT_SUPPORTED (4)
     if (v.error.code === 3 || v.error.code === 4) {
-      console.warn(`[VideoPlayer] Native HTML5 video failed (code ${v.error.code}) — activating Universal Codec Engine`);
-      hasAttemptedFallbackRef.current = true;
       const sessionId = activeLessonSessionRef.current;
-      runUniversalVideoConversion(fileObj, 'remux-audio-aac', sessionId);
+      if (videoFallbackStageRef.current === 'none') {
+        const videoUnsupported = mediaInfo?.videoTracks?.[0]?.browserSupported === false;
+        const targetMode: RemuxTranscodeMode = videoUnsupported ? 'full-transcode' : 'remux-audio-aac';
+        videoFallbackStageRef.current = videoUnsupported ? 'transcode' : 'remux';
+        hasAttemptedFallbackRef.current = true;
+        console.warn(`[VideoPlayer] Native HTML5 video failed (code ${v.error.code}) — activating Universal Codec Engine (${targetMode})`);
+        runUniversalVideoConversion(fileObj, targetMode, sessionId);
+      } else if (videoFallbackStageRef.current === 'remux') {
+        videoFallbackStageRef.current = 'transcode';
+        hasAttemptedFallbackRef.current = true;
+        console.warn(`[VideoPlayer] Remuxed video failed playback (code ${v.error.code}) — escalating to full H.264/AAC decode`);
+        runUniversalVideoConversion(fileObj, 'full-transcode', sessionId);
+      }
     }
-  }, [fileObj, codecJobProgress, runUniversalVideoConversion]);
+  }, [fileObj, codecJobProgress, mediaInfo, runUniversalVideoConversion]);
 
   // Merge prop tracks and directly detected tracks without duplicates
   const rawTrackList = [
@@ -1155,11 +1354,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     const currentBound = a.dataset.boundSrc || '';
 
     if (!targetUrl) {
+      clearAudioSeekWait();
       if (currentBound) {
         a.pause();
         a.removeAttribute('src');
         a.dataset.boundSrc = '';
         a.load();
+      }
+      if (v) {
+        v.muted = isMutedRef.current;
+        v.volume = volumeRef.current;
       }
       return;
     }
@@ -1176,22 +1380,38 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         const targetT = Math.max(0, v.currentTime + audioSyncOffsetRef.current);
         if (!streamingAudioBridgeRef.current) {
           try {
-            a.currentTime = targetT;
+            a.currentTime = snapAudioTimeToBuffered(a, targetT);
           } catch {
             // ignore until metadata loads
           }
-          const isAwayWithAutoPause =
+          const isHiddenWithAutoPause =
             autoPauseOnBlurRef.current &&
             !isInPiPRef.current &&
             !isSecondScreenOpenRef.current &&
-            (document.hidden || document.visibilityState === 'hidden' || !document.hasFocus());
-          if ((!v.paused || backgroundAudioOnlyRef.current) && !userPausedRef.current && !isAwayWithAutoPause) {
+            (document.hidden || document.visibilityState === 'hidden');
+          if ((!v.paused || backgroundAudioOnlyRef.current) && !userPausedRef.current && !isHiddenWithAutoPause) {
+            markPlayTransition();
             a.play().catch(err => console.log('Audio bind play err:', err));
           }
         }
       }
     }
-  }, [activeAudioTrack?.url, playbackRate]);
+  }, [activeAudioTrack?.url, playbackRate, clearAudioSeekWait, snapAudioTimeToBuffered, markPlayTransition]);
+
+  // Keep <video> and <audio> hardware mute & volume deterministically synchronized across source/remux/bridge transitions
+  useEffect(() => {
+    const v = videoRef.current;
+    const a = audioRef.current;
+    const hasBridgedOrExternalAudio = Boolean(activeAudioTrack?.url);
+    if (v) {
+      v.muted = hasBridgedOrExternalAudio ? true : isMuted;
+      v.volume = volume;
+    }
+    if (a && hasBridgedOrExternalAudio) {
+      a.muted = isMuted;
+      a.volume = isMuted ? 0 : volume;
+    }
+  }, [activeAudioTrack?.url, isMuted, volume, effectiveVideoSrc]);
 
   // Reset states on source change
   useEffect(() => {
@@ -1205,6 +1425,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     destroyMkvSubExtractor();
     customSubtitleBlobUrlsRef.current.forEach(url => URL.revokeObjectURL(url));
     customSubtitleBlobUrlsRef.current.clear();
+    ownedAudioBlobUrlsRef.current.forEach(url => URL.revokeObjectURL(url));
+    ownedAudioBlobUrlsRef.current.clear();
+    setCustomAudioTracks([]);
+    setAudioTelemetry(null);
     parsedCuesCacheRef.current.clear();
     activeParsedCuesRef.current = [];
     lastRenderedCueTextsRef.current = [];
@@ -1225,10 +1449,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     setCountdown(8);
     setIsCountdownActive(false);
     audioBridgeAutoRetryRef.current = 0;
+    audioSwitchSeqRef.current += 1;
+    activeAudioSourceMetaRef.current = null;
+    lastEscalatedAudioSrcRef.current = '';
     userPausedRef.current = false;
     backgroundAudioOnlyRef.current = false;
     browserPausedVideoInBackgroundRef.current = false;
     suppressNextAudioResyncRef.current = false;
+    clearAudioSeekWait();
     if (audioRef.current) {
       audioRef.current.pause();
       audioRef.current.removeAttribute('src');
@@ -1247,33 +1475,32 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     }
   }, [videoSrc, lessonPath]);
 
-  // Clean up extracted blob URLs on change
+  // Clean up custom subtitle/audio blob URLs, MKV subtitle demuxer, and timers on unmount ONLY
+  // (Never revoke while adding additional custom/extracted audio or subtitle tracks!)
   useEffect(() => {
-    return () => {
-      Object.values(extractedBlobUrls).forEach(url => URL.revokeObjectURL(url));
-    };
-  }, [extractedBlobUrls]);
-
-  // Clean up custom audio blob URLs
-  useEffect(() => {
-    return () => {
-      customAudioTracks.forEach(t => {
-        if (t.url) URL.revokeObjectURL(t.url);
-      });
-    };
-  }, [customAudioTracks]);
-
-  // Clean up custom subtitle blob URLs, MKV subtitle demuxer, and notice timer on unmount ONLY
-  // (Never revoke while adding additional custom/extracted subtitle tracks!)
-  useEffect(() => {
-    const blobUrls = customSubtitleBlobUrlsRef.current;
+    const subBlobUrls = customSubtitleBlobUrlsRef.current;
+    const audioBlobUrls = ownedAudioBlobUrlsRef.current;
     return () => {
       destroyMkvSubExtractor();
-      blobUrls.forEach(url => URL.revokeObjectURL(url));
-      blobUrls.clear();
+      subBlobUrls.forEach(url => URL.revokeObjectURL(url));
+      subBlobUrls.clear();
+      audioBlobUrls.forEach(url => URL.revokeObjectURL(url));
+      audioBlobUrls.clear();
       if (resumeNoticeTimerRef.current) {
         clearTimeout(resumeNoticeTimerRef.current);
         resumeNoticeTimerRef.current = null;
+      }
+      if (audioSeekWatchdogRef.current) {
+        clearTimeout(audioSeekWatchdogRef.current);
+        audioSeekWatchdogRef.current = null;
+      }
+      if (playTransitionTimerRef.current) {
+        clearTimeout(playTransitionTimerRef.current);
+        playTransitionTimerRef.current = null;
+      }
+      if (audioBridgeRetryTimerRef.current) {
+        clearTimeout(audioBridgeRetryTimerRef.current);
+        audioBridgeRetryTimerRef.current = null;
       }
     };
   }, [destroyMkvSubExtractor]);
@@ -1528,13 +1755,25 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     };
   }, [autoPauseOnBlur]);
 
-  // Wire OS / browser Media Session play/pause actions so user-initiated background pauses
-  // (e.g., headphone button, keyboard media key, Chrome media control) are always respected.
+  // Wire OS / browser Media Session play/pause/seek actions + internal Bookmark seek events
   useEffect(() => {
-    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    const handleCustomSeekEvent = (evt: Event) => {
+      const detail = (evt as CustomEvent<{ timestamp?: number; play?: boolean }>).detail;
+      if (detail && typeof detail.timestamp === 'number' && Number.isFinite(detail.timestamp)) {
+        seekToTimeRef.current(detail.timestamp, { ensurePlaying: Boolean(detail.play) });
+      }
+    };
+    window.addEventListener('orbit:seek-to', handleCustomSeekEvent);
+
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) {
+      return () => {
+        window.removeEventListener('orbit:seek-to', handleCustomSeekEvent);
+      };
+    }
     const ms = navigator.mediaSession;
     try {
       ms.setActionHandler('pause', () => {
+        clearAudioSeekWait();
         userPausedRef.current = true;
         backgroundAudioOnlyRef.current = false;
         browserPausedVideoInBackgroundRef.current = false;
@@ -1557,20 +1796,49 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         }
         backgroundAudioOnlyRef.current = false;
         browserPausedVideoInBackgroundRef.current = false;
+        markPlayTransition();
         v?.play().then(() => setIsPlaying(true)).catch(() => {});
+        if (activeAudioUrlRef.current && a && a.dataset.boundSrc && a.paused) {
+          a.play().catch(() => {});
+        }
+      });
+      ms.setActionHandler('seekbackward', (details) => {
+        const offset = details?.seekOffset ?? 10;
+        const base =
+          backgroundAudioOnlyRef.current && audioRef.current
+            ? Math.max(0, audioRef.current.currentTime - audioSyncOffsetRef.current)
+            : (videoRef.current?.currentTime ?? 0);
+        seekToTimeRef.current(Math.max(0, base - offset));
+      });
+      ms.setActionHandler('seekforward', (details) => {
+        const offset = details?.seekOffset ?? 10;
+        const base =
+          backgroundAudioOnlyRef.current && audioRef.current
+            ? Math.max(0, audioRef.current.currentTime - audioSyncOffsetRef.current)
+            : (videoRef.current?.currentTime ?? 0);
+        seekToTimeRef.current(base + offset);
+      });
+      ms.setActionHandler('seekto', (details) => {
+        if (details && typeof details.seekTime === 'number' && Number.isFinite(details.seekTime)) {
+          seekToTimeRef.current(details.seekTime);
+        }
       });
     } catch {
       // Some browsers restrict specific MediaSession handlers
     }
     return () => {
+      window.removeEventListener('orbit:seek-to', handleCustomSeekEvent);
       try {
         ms.setActionHandler('pause', null);
         ms.setActionHandler('play', null);
+        ms.setActionHandler('seekbackward', null);
+        ms.setActionHandler('seekforward', null);
+        ms.setActionHandler('seekto', null);
       } catch {
         // ignore
       }
     };
-  }, []);
+  }, [clearAudioSeekWait, markPlayTransition]);
 
   // Keep bottom control bar persistently visible in standard/cinema view (like docked YouTube player);
   // auto-hide after 3s of idle mouse ONLY inside true Fullscreen when no menus/scrubbing are active.
@@ -1630,9 +1898,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const togglePlay = () => {
     if (!videoRef.current) return;
     const currentlyPlaying =
+      waitingForAudioSeekRef.current ||
       !videoRef.current.paused ||
       (backgroundAudioOnlyRef.current && !!audioRef.current && !audioRef.current.paused);
     if (currentlyPlaying) {
+      clearAudioSeekWait();
       userPausedRef.current = true;
       backgroundAudioOnlyRef.current = false;
       browserPausedVideoInBackgroundRef.current = false;
@@ -1647,6 +1917,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       userPausedRef.current = false;
       backgroundAudioOnlyRef.current = false;
       browserPausedVideoInBackgroundRef.current = false;
+      markPlayTransition();
+      if (!activeAudioTrack.url) {
+        videoRef.current.muted = isMuted;
+        videoRef.current.volume = volume;
+      }
       videoRef.current
         .play()
         .then(() => {
@@ -1659,6 +1934,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         });
       if (audioRef.current && activeAudioTrack.url) {
         videoRef.current.muted = true;
+        audioRef.current.playbackRate = videoRef.current.playbackRate;
+        audioRef.current.volume = isMuted ? 0 : volume;
+        audioRef.current.muted = isMuted;
         const rawT = Math.max(0, videoRef.current.currentTime + audioSyncOffset);
         const snappedT = snapAudioTimeToBuffered(audioRef.current, rawT);
         try {
@@ -1671,18 +1949,175 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     }
   };
 
+  /**
+   * Authoritative lockstep seek handler used across Backward/Forward (-10s/+10s) buttons,
+   * Arrow/J/L/Home/End shortcuts, Replay, Timeline click/scrub, Bookmarks, and MediaSession.
+   * Ensures <audio> (MSE StreamingAudioBridge or external/extracted audio) and <video> never diverge.
+   */
+  const seekToTime = (rawTargetTime: number, opts?: { ensurePlaying?: boolean }) => {
+    const v = videoRef.current;
+    if (!v || !Number.isFinite(rawTargetTime)) return;
+    const a = audioRef.current;
+
+    const vidDur = v.duration;
+    const maxSeekTime =
+      Number.isFinite(vidDur) && vidDur > 0
+        ? vidDur
+        : duration > 0
+          ? duration
+          : (v.seekable && v.seekable.length > 0
+              ? v.seekable.end(v.seekable.length - 1)
+              : Number.POSITIVE_INFINITY);
+
+    const newTime = Math.max(0, Math.min(rawTargetTime, maxSeekTime));
+
+    const shouldResumePlay =
+      Boolean(opts?.ensurePlaying) ||
+      waitingForAudioSeekRef.current ||
+      (!userPausedRef.current && (!v.paused || isPlaying || (backgroundAudioOnlyRef.current && !!a && !a.paused)));
+
+    if ((isCompleted || isCountdownActive) && (!Number.isFinite(maxSeekTime) || newTime < maxSeekTime - 0.25)) {
+      setIsCompleted(false);
+      setIsCountdownActive(false);
+    }
+
+    backgroundAudioOnlyRef.current = false;
+    browserPausedVideoInBackgroundRef.current = false;
+
+    try {
+      v.currentTime = newTime;
+    } catch {
+      // ignore if media not yet seekable
+    }
+    setCurrentTimeState(newTime);
+    mkvSubExtractorRef.current?.prioritizeTime(newTime);
+    if (isSubtitlesActive) {
+      if (activeParsedCuesRef.current.length > 0) {
+        evaluateParsedCuesAtTime(newTime);
+      } else {
+        readActiveStreamCues();
+      }
+    }
+
+    const activeUrl = activeAudioTrack?.url;
+    if (!activeUrl || !a) {
+      clearAudioSeekWait();
+      v.muted = isMutedRef.current;
+      v.volume = volumeRef.current;
+      if (shouldResumePlay && v.paused) {
+        userPausedRef.current = false;
+        v.play().then(() => setIsPlaying(true)).catch(() => {});
+      }
+      return;
+    }
+
+    v.muted = true;
+    a.playbackRate = v.playbackRate;
+    a.volume = isMutedRef.current ? 0 : volumeRef.current;
+    a.muted = isMutedRef.current;
+
+    const rawAudioTime = Math.max(0, newTime + audioSyncOffsetRef.current);
+    const bridge = streamingAudioBridgeRef.current;
+
+    if (bridge) {
+      bridge.seekTo(newTime);
+      const hasBufferedAudio = isAudioElementTimeBuffered(a, rawAudioTime) || bridge.isTimeBuffered(rawAudioTime);
+
+      if (hasBufferedAudio) {
+        clearAudioSeekWait();
+        const snappedT = snapAudioTimeToBuffered(a, rawAudioTime);
+        try {
+          a.currentTime = snappedT;
+        } catch {
+          // ignore
+        }
+        if (shouldResumePlay) {
+          userPausedRef.current = false;
+          markPlayTransition();
+          setIsPlaying(true);
+          if (v.paused) {
+            v.play().catch(() => {});
+          }
+          a.play().catch(() => {});
+        }
+      } else if (shouldResumePlay) {
+        // Target audio chunk is being decoded by FFmpeg WASM right now (~0.4-1s):
+        // hold <video> at the exact sought frame so video never runs ahead silently without sound!
+        userPausedRef.current = false;
+        waitingForAudioSeekRef.current = true;
+        setIsWaitingForAudioSeek(true);
+        setIsPlaying(true);
+        if (!v.paused) v.pause();
+        if (!a.paused) a.pause();
+        try {
+          a.currentTime = rawAudioTime;
+        } catch {
+          // ignore
+        }
+        if (audioSeekWatchdogRef.current) {
+          clearTimeout(audioSeekWatchdogRef.current);
+        }
+        audioSeekWatchdogRef.current = setTimeout(() => {
+          if (!waitingForAudioSeekRef.current) return;
+          clearAudioSeekWait();
+          if (!userPausedRef.current && videoRef.current) {
+            markPlayTransition();
+            videoRef.current.play().catch(() => {});
+            if (audioRef.current && activeAudioUrlRef.current) {
+              const fallbackT = snapAudioTimeToBuffered(
+                audioRef.current,
+                Math.max(0, videoRef.current.currentTime + audioSyncOffsetRef.current)
+              );
+              try {
+                audioRef.current.currentTime = fallbackT;
+              } catch {
+                // ignore
+              }
+              audioRef.current.play().catch(() => {});
+            }
+          }
+        }, 8000);
+      } else {
+        clearAudioSeekWait();
+        try {
+          a.currentTime = rawAudioTime;
+        } catch {
+          // ignore
+        }
+      }
+      return;
+    }
+
+    // External / pure-JS MP4 extracted / one-shot FFmpeg bridged audio track
+    clearAudioSeekWait();
+    const snappedT = snapAudioTimeToBuffered(a, rawAudioTime);
+    try {
+      a.currentTime = snappedT;
+    } catch {
+      // ignore until metadata loads
+    }
+    if (shouldResumePlay) {
+      userPausedRef.current = false;
+      markPlayTransition();
+      setIsPlaying(true);
+      if (v.paused) {
+        v.play().catch(() => {});
+      }
+      a.play().catch(() => {});
+    }
+  };
+
+  useEffect(() => {
+    seekToTimeRef.current = seekToTime;
+  });
+
   const seek = (amount: number) => {
     if (!videoRef.current) return;
-    const newTime = Math.min(
-      Math.max(0, videoRef.current.currentTime + amount),
-      duration
-    );
-    videoRef.current.currentTime = newTime;
-    setCurrentTimeState(newTime);
-    streamingAudioBridgeRef.current?.notifyTime(newTime);
-    if (audioRef.current && activeAudioTrack.url) {
-      audioRef.current.currentTime = Math.max(0, newTime + audioSyncOffset);
-    }
+    const baseTime =
+      backgroundAudioOnlyRef.current && audioRef.current
+        ? Math.max(0, audioRef.current.currentTime - audioSyncOffsetRef.current)
+        : videoRef.current.currentTime;
+    seekToTime(baseTime + amount);
   };
 
   const formatTime = (secs: number) => {
@@ -1921,15 +2356,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     const fraction = Math.max(0, Math.min(1, offsetX / rect.width));
     const newTime = fraction * duration;
 
-    wasPlayingBeforeScrubRef.current = isPlaying;
+    wasPlayingBeforeScrubRef.current = isPlaying || waitingForAudioSeekRef.current;
+    clearAudioSeekWait();
     isScrubbingRef.current = true;
     backgroundAudioOnlyRef.current = false;
     browserPausedVideoInBackgroundRef.current = false;
-    if (isPlaying && videoRef.current) {
+    if (videoRef.current && !videoRef.current.paused) {
       videoRef.current.pause();
-      if (audioRef.current && activeAudioTrack.url) {
-        audioRef.current.pause();
-      }
+    }
+    if (audioRef.current && !audioRef.current.paused) {
+      audioRef.current.pause();
     }
 
     setIsScrubbing(true);
@@ -1944,9 +2380,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     if (videoRef.current) {
       videoRef.current.currentTime = newTime;
       setCurrentTimeState(newTime);
-      streamingAudioBridgeRef.current?.notifyTime(newTime);
+      streamingAudioBridgeRef.current?.seekTo(newTime);
       if (audioRef.current && activeAudioTrack.url) {
-        audioRef.current.currentTime = Math.max(0, newTime + audioSyncOffset);
+        const snappedT = snapAudioTimeToBuffered(audioRef.current, Math.max(0, newTime + audioSyncOffset));
+        try {
+          audioRef.current.currentTime = snappedT;
+        } catch {
+          // ignore
+        }
       }
     }
   };
@@ -1983,7 +2424,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         videoRef.current.currentTime = targetTime;
         setCurrentTimeState(targetTime);
         if (audioRef.current && activeAudioTrack.url) {
-          audioRef.current.currentTime = Math.max(0, targetTime + audioSyncOffset);
+          const snappedT = snapAudioTimeToBuffered(audioRef.current, Math.max(0, targetTime + audioSyncOffset));
+          try {
+            audioRef.current.currentTime = snappedT;
+          } catch {
+            // ignore
+          }
         }
       }
     };
@@ -1992,17 +2438,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       isScrubbingRef.current = false;
       setIsScrubbing(false);
       setIsPreciseSeeking(false);
-      if (videoRef.current) {
-        streamingAudioBridgeRef.current?.notifyTime(videoRef.current.currentTime);
-      }
 
-      if (wasPlayingBeforeScrubRef.current && videoRef.current) {
-        userPausedRef.current = false;
-        videoRef.current.play().catch(err => console.log('Playback error after scrub:', err));
-        if (audioRef.current && activeAudioTrack.url) {
-          audioRef.current.play().catch(err => console.log('Audio playback error after scrub:', err));
+      if (videoRef.current) {
+        if (wasPlayingBeforeScrubRef.current) {
+          userPausedRef.current = false;
+          seekToTimeRef.current(videoRef.current.currentTime, { ensurePlaying: true });
+        } else {
+          seekToTimeRef.current(videoRef.current.currentTime);
         }
-        setIsPlaying(true);
       }
     };
 
@@ -2046,13 +2489,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     const fraction = Math.max(0, Math.min(1, offsetX / rect.width));
     const newTime = fraction * duration;
 
-    wasPlayingBeforeScrubRef.current = isPlaying;
+    wasPlayingBeforeScrubRef.current = isPlaying || waitingForAudioSeekRef.current;
+    clearAudioSeekWait();
     isScrubbingRef.current = true;
     backgroundAudioOnlyRef.current = false;
     browserPausedVideoInBackgroundRef.current = false;
-    if (isPlaying && videoRef.current) {
+    if (videoRef.current && !videoRef.current.paused) {
       videoRef.current.pause();
-      if (audioRef.current && activeAudioTrack.url) audioRef.current.pause();
+    }
+    if (audioRef.current && !audioRef.current.paused) {
+      audioRef.current.pause();
     }
 
     setIsScrubbing(true);
@@ -2068,9 +2514,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     if (videoRef.current) {
       videoRef.current.currentTime = newTime;
       setCurrentTimeState(newTime);
-      streamingAudioBridgeRef.current?.notifyTime(newTime);
+      streamingAudioBridgeRef.current?.seekTo(newTime);
       if (audioRef.current && activeAudioTrack.url) {
-        audioRef.current.currentTime = Math.max(0, newTime + audioSyncOffset);
+        const snappedT = snapAudioTimeToBuffered(audioRef.current, Math.max(0, newTime + audioSyncOffset));
+        try {
+          audioRef.current.currentTime = snappedT;
+        } catch {
+          // ignore
+        }
       }
     }
   };
@@ -2104,7 +2555,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       videoRef.current.currentTime = targetTime;
       setCurrentTimeState(targetTime);
       if (audioRef.current && activeAudioTrack.url) {
-        audioRef.current.currentTime = Math.max(0, targetTime + audioSyncOffset);
+        const snappedT = snapAudioTimeToBuffered(audioRef.current, Math.max(0, targetTime + audioSyncOffset));
+        try {
+          audioRef.current.currentTime = snappedT;
+        } catch {
+          // ignore
+        }
       }
     }
   };
@@ -2115,13 +2571,13 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     setIsPreciseSeeking(false);
     setIsHoveringTimeline(false);
 
-    if (wasPlayingBeforeScrubRef.current && videoRef.current) {
-      userPausedRef.current = false;
-      videoRef.current.play().catch(err => console.log('Playback error:', err));
-      if (audioRef.current && activeAudioTrack.url) {
-        audioRef.current.play().catch(err => console.log('Audio error:', err));
+    if (videoRef.current) {
+      if (wasPlayingBeforeScrubRef.current) {
+        userPausedRef.current = false;
+        seekToTime(videoRef.current.currentTime, { ensurePlaying: true });
+      } else {
+        seekToTime(videoRef.current.currentTime);
       }
-      setIsPlaying(true);
     }
   };
 
@@ -2134,15 +2590,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       seek(5);
     } else if (e.key === 'Home') {
       e.preventDefault();
-      if (videoRef.current) {
-        videoRef.current.currentTime = 0;
-        setCurrentTimeState(0);
-      }
+      seekToTime(0);
     } else if (e.key === 'End') {
       e.preventDefault();
-      if (videoRef.current && duration) {
-        videoRef.current.currentTime = duration;
-        setCurrentTimeState(duration);
+      if (duration) {
+        seekToTime(duration);
       }
     }
   };
@@ -2152,9 +2604,13 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     const newMute = !isMuted;
     if (activeAudioTrack.url) {
       videoRef.current.muted = true;
-      if (audioRef.current) audioRef.current.muted = newMute;
+      if (audioRef.current) {
+        audioRef.current.muted = newMute;
+        audioRef.current.volume = newMute ? 0 : volume;
+      }
     } else {
       videoRef.current.muted = newMute;
+      videoRef.current.volume = volume;
     }
     setIsMuted(newMute);
   };
@@ -2162,13 +2618,15 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const handleVolumeChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (!videoRef.current) return;
     const newVol = parseFloat(e.target.value);
+    const shouldMute = newVol === 0;
     videoRef.current.volume = newVol;
+    videoRef.current.muted = activeAudioTrack.url ? true : shouldMute;
     if (audioRef.current) {
       audioRef.current.volume = newVol;
-      audioRef.current.muted = newVol === 0;
+      audioRef.current.muted = shouldMute;
     }
     setVolume(newVol);
-    setIsMuted(newVol === 0);
+    setIsMuted(shouldMute);
   };
 
   const changeSpeed = (rate: number, closeMenu: boolean = false) => {
@@ -2186,6 +2644,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   };
 
   const handleSelectAudioTrack = async (trackId: string) => {
+    const switchSeq = ++audioSwitchSeqRef.current;
     setSelectedAudioTrackId(trackId);
     setShowAudioMenu(false);
 
@@ -2198,10 +2657,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
     // 0. HLS / MPEG-DASH multi-track stream audio switching
     if (trackId.startsWith('hls_audio_') && hlsRef.current && track?.internalIndex !== undefined) {
+      activeAudioSourceMetaRef.current = null;
       hlsRef.current.audioTrack = track.internalIndex;
       return;
     }
     if (trackId.startsWith('dash_audio_') && dashPlayerRef.current && track?.internalIndex !== undefined) {
+      activeAudioSourceMetaRef.current = null;
       const dashTracks = dashPlayerRef.current.getTracksFor('audio') || [];
       if (dashTracks[track.internalIndex]) {
         dashPlayerRef.current.setCurrentTrack(dashTracks[track.internalIndex]);
@@ -2210,11 +2671,36 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     }
 
     if (trackId === 'default') {
+      const primaryAudio = mediaInfo?.audioTracks?.[0];
+      if (streamingAudioUrl && streamingAudioTrackKey === 'default') {
+        activeAudioSourceMetaRef.current = {
+          trackId: 'default',
+          streamIndex: 0,
+          codec: primaryAudio?.codec,
+          isEmbedded: true,
+          isStreamingBridge: true,
+        };
+        playExternalAudio(streamingAudioUrl);
+        return;
+      }
       const bridgedDefaultUrl = extractedBlobUrls['default'];
       if (bridgedDefaultUrl) {
+        activeAudioSourceMetaRef.current = {
+          trackId: 'default',
+          streamIndex: 0,
+          codec: primaryAudio?.codec,
+          isEmbedded: true,
+          isStreamingBridge: false,
+        };
         playExternalAudio(bridgedDefaultUrl);
         return;
       }
+      if (fileObj && primaryAudio && primaryAudio.browserSupported === false) {
+        await runUniversalAudioBridge(fileObj, 0, primaryAudio.codec, activeLessonSessionRef.current, 'default');
+        return;
+      }
+      destroyStreamingAudioBridge();
+      activeAudioSourceMetaRef.current = null;
       if (audioRef.current) {
         audioRef.current.pause();
       }
@@ -2224,26 +2710,51 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           videoEl.audioTracks[i].enabled = (i === 0);
         }
       }
+      setActiveEngine(prev => prev === 'ffmpeg-audio-bridge' ? 'native' : prev);
       videoRef.current.muted = isMuted;
+      videoRef.current.volume = volume;
       return;
     }
 
-    // 1. Check if browser supports native container audioTracks (e.g. Safari or Chrome with flag)
+    // 1. Check if browser supports native container audioTracks ONLY when no local fileObj is available
+    // (Chromium's experimental video.audioTracks frequently skips surround tracks or goes silent on MKV/MP4 switches!)
     const videoEl = videoRef.current as any;
     const isCodecSupportedNatively = !track?.codec || ['AAC', 'MP3', 'Opus', 'Vorbis', 'FLAC'].includes(track.codec);
-    if (videoEl.audioTracks && videoEl.audioTracks.length > 1 && isCodecSupportedNatively) {
+    const targetIdx = track?.embeddedIndex !== undefined ? track.embeddedIndex : (track?.internalIndex ?? 0);
+    if (
+      !fileObj &&
+      videoEl.audioTracks &&
+      videoEl.audioTracks.length > 1 &&
+      isCodecSupportedNatively &&
+      targetIdx >= 0 &&
+      targetIdx < videoEl.audioTracks.length
+    ) {
+      destroyStreamingAudioBridge();
+      activeAudioSourceMetaRef.current = null;
       if (audioRef.current) audioRef.current.pause();
-      const targetIdx = track?.embeddedIndex !== undefined ? track.embeddedIndex : (track?.internalIndex || 0);
       for (let i = 0; i < videoEl.audioTracks.length; i++) {
         videoEl.audioTracks[i].enabled = (i === targetIdx);
       }
       videoRef.current.muted = isMuted;
+      videoRef.current.volume = volume;
       return;
     }
+
+    const streamIndex = track?.embeddedIndex !== undefined ? track.embeddedIndex : 0;
 
     // 2. If it's an external URL (already has track.url or cached in extractedBlobUrls)
     const targetUrl = track?.url || extractedBlobUrls[trackId];
     if (targetUrl) {
+      if (streamingAudioTrackKey !== trackId) {
+        destroyStreamingAudioBridge();
+      }
+      activeAudioSourceMetaRef.current = {
+        trackId: track?.id || trackId,
+        streamIndex,
+        codec: track?.codec,
+        isEmbedded: track?.isEmbedded,
+        isStreamingBridge: streamingAudioTrackKey === trackId,
+      };
       playExternalAudio(targetUrl);
       return;
     }
@@ -2255,39 +2766,78 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       const sessionId = activeLessonSessionRef.current;
       try {
         const targetTrackId = track.trackId || (track.embeddedIndex !== undefined ? track.embeddedIndex + 1 : 1);
-        const streamIndex = track.embeddedIndex !== undefined ? track.embeddedIndex : 0;
 
-        // Fast path: Pure JS ADTS extraction for AAC in MP4/MOV
+        // Fast path: Pure JS zero-copy ISO-BMFF extraction for AAC in MP4/MOV (~15ms)
         let extractedUrl = await extractMp4AudioTrack(fileObj, targetTrackId);
+        if (switchSeq !== audioSwitchSeqRef.current || sessionId !== activeLessonSessionRef.current) {
+          if (extractedUrl) URL.revokeObjectURL(extractedUrl);
+          return;
+        }
 
-        // Universal VLC parity path: Real-Time StreamingAudioBridge for large movies (E-AC-3 / AC-3 / DTS / TrueHD / MKV / AVI / TS)
+        // Second fast path: Lossless zero-reencode stream copy (`-c:a copy`) for native 1-2ch codecs
+        // (AAC, MP3, Opus, Vorbis, FLAC) on small files (<= 25 MB) -> ~0.2-0.5s one-shot;
+        // Larger containers, multi-channel streams, or copy failures escalate immediately to real-time MSE StreamingAudioBridge!
         if (!extractedUrl) {
-          if (isStreamingAudioBridgeSupported() && (fileObj.size > 40 * 1024 * 1024 || duration > 90)) {
+          const mseSupported = isStreamingAudioBridgeSupported();
+          const canFastCopy = canStreamCopyAudioCodec(track.codec, track.channels) && fileObj.size <= 25 * 1024 * 1024;
+          const shouldStreamInRealtime = mseSupported && !canFastCopy;
+
+          if (shouldStreamInRealtime) {
             await runUniversalAudioBridge(fileObj, streamIndex, track.codec, sessionId, track.id);
-            setIsExtractingAudio(false);
+            if (switchSeq === audioSwitchSeqRef.current) {
+              setIsExtractingAudio(false);
+            }
             return;
           }
 
-          extractedUrl = await extractUniversalAudioTrack(
-            fileObj,
-            streamIndex,
-            track.codec,
-            (prog) => {
-              if (sessionId !== activeLessonSessionRef.current) return;
-              setAudioBridgeProgress(prog);
+          destroyStreamingAudioBridge();
+          try {
+            extractedUrl = await extractUniversalAudioTrack(
+              fileObj,
+              streamIndex,
+              track.codec,
+              (prog) => {
+                if (sessionId !== activeLessonSessionRef.current || switchSeq !== audioSwitchSeqRef.current) return;
+                setAudioBridgeProgress(prog);
+              },
+              { copyOnly: mseSupported, channels: track.channels }
+            );
+          } catch (copyErr) {
+            if (switchSeq !== audioSwitchSeqRef.current || sessionId !== activeLessonSessionRef.current) {
+              return;
             }
-          );
-          if (sessionId === activeLessonSessionRef.current) {
+            if (mseSupported) {
+              console.info('[VideoPlayer] Fast stream-copy unavailable, switching to StreamingAudioBridge:', copyErr);
+              setAudioBridgeProgress(null);
+              await runUniversalAudioBridge(fileObj, streamIndex, track.codec, sessionId, track.id);
+              if (switchSeq === audioSwitchSeqRef.current) {
+                setIsExtractingAudio(false);
+              }
+              return;
+            }
+            throw copyErr;
+          }
+          if (sessionId === activeLessonSessionRef.current && switchSeq === audioSwitchSeqRef.current) {
             setAudioBridgeProgress(null);
           }
+        } else {
+          destroyStreamingAudioBridge();
         }
 
-        if (sessionId !== activeLessonSessionRef.current) {
+        if (sessionId !== activeLessonSessionRef.current || switchSeq !== audioSwitchSeqRef.current) {
           if (extractedUrl) URL.revokeObjectURL(extractedUrl);
           return;
         }
 
         if (extractedUrl) {
+          ownedAudioBlobUrlsRef.current.add(extractedUrl);
+          activeAudioSourceMetaRef.current = {
+            trackId: track.id,
+            streamIndex,
+            codec: track.codec,
+            isEmbedded: true,
+            isStreamingBridge: false,
+          };
           setExtractedBlobUrls(prev => ({ ...prev, [track.id]: extractedUrl! }));
           playExternalAudio(extractedUrl);
           setActiveEngine(prev => prev === 'native' ? 'ffmpeg-audio-bridge' : prev);
@@ -2298,12 +2848,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           setTimeout(() => setResumeNotice(''), 4000);
         }
       } catch (err) {
-        console.warn('Audio extraction error:', err);
-        setAudioBridgeProgress(null);
-        setResumeNotice(`Failed to decode ${track.label}`);
-        setTimeout(() => setResumeNotice(''), 3500);
+        if (switchSeq === audioSwitchSeqRef.current) {
+          console.warn('Audio extraction error:', err);
+          setAudioBridgeProgress(null);
+          setResumeNotice(`Failed to decode ${track.label}`);
+          setTimeout(() => setResumeNotice(''), 3500);
+        }
       } finally {
-        setIsExtractingAudio(false);
+        if (switchSeq === audioSwitchSeqRef.current) {
+          setIsExtractingAudio(false);
+        }
       }
     }
   };
@@ -2311,23 +2865,27 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const playExternalAudio = (url: string) => {
     if (!videoRef.current) return;
     videoRef.current.muted = true;
-    if (audioRef.current) {
-      if (audioRef.current.dataset.boundSrc !== url) {
-        audioRef.current.dataset.boundSrc = url;
-        audioRef.current.src = url;
+    const a = audioRef.current;
+    if (a) {
+      if (a.dataset.boundSrc !== url) {
+        a.dataset.boundSrc = url;
+        a.src = url;
       }
-      const rawT = Math.max(0, videoRef.current.currentTime + audioSyncOffset);
-      const snappedT = snapAudioTimeToBuffered(audioRef.current, rawT);
-      try {
-        audioRef.current.currentTime = snappedT;
-      } catch {
-        // ignore until metadata loads
+      a.playbackRate = videoRef.current.playbackRate || playbackRate;
+      a.volume = isMuted ? 0 : volume;
+      a.muted = isMuted;
+      if (a.readyState >= 1) {
+        const rawT = Math.max(0, videoRef.current.currentTime + audioSyncOffset);
+        const snappedT = snapAudioTimeToBuffered(a, rawT);
+        try {
+          a.currentTime = snappedT;
+        } catch {
+          // ignore until metadata loads
+        }
       }
-      audioRef.current.playbackRate = playbackRate;
-      audioRef.current.volume = isMuted ? 0 : volume;
-      audioRef.current.muted = isMuted;
-      if (isPlaying && !videoRef.current.paused) {
-        audioRef.current.play().catch(e => console.log('Audio track playback error:', e));
+      if (!videoRef.current.paused && !userPausedRef.current) {
+        markPlayTransition();
+        a.play().catch(e => console.log('Audio track playback error:', e));
       }
     }
   };
@@ -2337,6 +2895,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     if (!file) return;
 
     const url = URL.createObjectURL(file);
+    ownedAudioBlobUrlsRef.current.add(url);
     const baseName = file.name.replace(/\.[^/.]+$/, '');
     const newTrack: AudioTrackOption = {
       id: `custom_${Date.now()}`,
@@ -2352,9 +2911,18 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const adjustAudioSync = (delta: number) => {
     const newOffset = Math.round((audioSyncOffset + delta) * 10) / 10;
     if (newOffset >= -5 && newOffset <= 5) {
+      audioSyncOffsetRef.current = newOffset;
       setAudioSyncOffset(newOffset);
-      if (audioRef.current && videoRef.current) {
-        audioRef.current.currentTime = Math.max(0, videoRef.current.currentTime + newOffset);
+      if (audioRef.current && videoRef.current && activeAudioTrack.url) {
+        const snappedT = snapAudioTimeToBuffered(
+          audioRef.current,
+          Math.max(0, videoRef.current.currentTime + newOffset)
+        );
+        try {
+          audioRef.current.currentTime = snappedT;
+        } catch {
+          // ignore
+        }
       }
     }
   };
@@ -3187,13 +3755,18 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     if (savedTime > 2 && savedTime < videoDuration - 5) {
       videoRef.current.currentTime = savedTime;
       setCurrentTimeState(savedTime);
-      streamingAudioBridgeRef.current?.notifyTime(savedTime);
+      streamingAudioBridgeRef.current?.seekTo(savedTime);
       mkvSubExtractorRef.current?.prioritizeTime(savedTime);
       if (isSubtitlesActive && activeParsedCuesRef.current.length > 0) {
         evaluateParsedCuesAtTime(savedTime);
       }
       if (audioRef.current && activeAudioTrack.url) {
-        audioRef.current.currentTime = Math.max(0, savedTime + audioSyncOffset);
+        const snappedT = snapAudioTimeToBuffered(audioRef.current, Math.max(0, savedTime + audioSyncOffset));
+        try {
+          audioRef.current.currentTime = snappedT;
+        } catch {
+          // ignore
+        }
       }
       setResumeNotice(`Resumed from last position (${formatTime(savedTime)})`);
       setTimeout(() => setResumeNotice(''), 4000);
@@ -3245,30 +3818,75 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       // ignore
     }
 
-    // Synchronize external / streamed audio drift (only while video is genuinely playing)
-    if (audioRef.current && activeAudioTrack.url && isPlaying && !videoRef.current.paused) {
-      const targetTime = Math.max(0, time + audioSyncOffset);
-      const bridge = streamingAudioBridgeRef.current;
-      if (bridge) {
-        if (bridge.isTimeBuffered(targetTime)) {
-          const snappedT = snapAudioTimeToBuffered(audioRef.current, targetTime);
-          if (Math.abs(audioRef.current.currentTime - snappedT) > 0.3) {
+    // Synchronize external / streamed audio drift & ensure audio never stays paused/stalled while video plays
+    if (!waitingForAudioSeekRef.current && !isScrubbingRef.current && !videoRef.current.paused) {
+      if (audioRef.current && activeAudioTrack.url) {
+        if (!videoRef.current.muted) {
+          videoRef.current.muted = true;
+        }
+        const a = audioRef.current;
+        const targetTime = Math.max(0, time + audioSyncOffset);
+        const bridge = streamingAudioBridgeRef.current;
+        if (bridge) {
+          const isBufferedNow = isAudioElementTimeBuffered(a, targetTime) || bridge.isTimeBuffered(targetTime);
+          if (isBufferedNow) {
+            const snappedT = snapAudioTimeToBuffered(a, targetTime);
+            const inPrimingOrSeamGap =
+              !isStrictlyInsideAudioBuffered(a, a.currentTime) && Math.abs(a.currentTime - snappedT) > 0.002;
+            if (Math.abs(a.currentTime - snappedT) > 0.28 || inPrimingOrSeamGap) {
+              try {
+                a.currentTime = snappedT;
+              } catch {
+                // ignore
+              }
+            }
+            if ((a.paused || a.readyState < 2) && !userPausedRef.current) {
+              markPlayTransition();
+              a.play().catch(() => {});
+            }
+          } else if (!userPausedRef.current) {
+            // Video moved into an unbuffered MSE audio region (e.g. external seek): trigger urgent seek & lockstep wait
+            seekToTime(time, { ensurePlaying: true });
+          }
+        } else {
+          const snappedT = snapAudioTimeToBuffered(a, targetTime);
+          const drift = Math.abs(a.currentTime - snappedT);
+          if (drift > 0.25) {
             try {
-              audioRef.current.currentTime = snappedT;
+              a.currentTime = snappedT;
             } catch {
               // ignore
             }
           }
-          if (audioRef.current.paused) {
-            audioRef.current.play().catch(() => {});
+          if (a.paused && !userPausedRef.current) {
+            markPlayTransition();
+            a.play().catch(() => {});
           }
         }
-      } else {
-        const drift = Math.abs(audioRef.current.currentTime - targetTime);
-        if (drift > 0.25) {
-          audioRef.current.currentTime = targetTime;
-        }
+      } else if (videoRef.current.muted !== isMuted) {
+        videoRef.current.muted = isMuted;
       }
+    }
+
+    if (audioRef.current && activeAudioTrack.url) {
+      const a = audioRef.current;
+      const expectedAudioT = Math.max(0, time + audioSyncOffset);
+      setAudioTelemetry({
+        mode: 'bridged',
+        playing: !a.paused && !a.ended,
+        muted: a.muted || a.volume === 0,
+        readyState: a.readyState,
+        driftMs: Math.round(Math.abs(a.currentTime - expectedAudioT) * 1000)
+      });
+    } else {
+      const v = videoRef.current;
+      setAudioTelemetry({
+        mode: 'native',
+        playing: !v.paused && !v.ended,
+        muted: v.muted || v.volume === 0,
+        readyState: v.readyState,
+        driftMs: 0
+      });
     }
     
     // Save progress to local storage (approx every 3 seconds or on milestones)
@@ -3282,19 +3900,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     userPausedRef.current = false;
     backgroundAudioOnlyRef.current = false;
     browserPausedVideoInBackgroundRef.current = false;
-    videoRef.current.currentTime = 0;
-    setCurrentTimeState(0);
     setIsCompleted(false);
     setIsCountdownActive(false);
-    if (audioRef.current && activeAudioTrack.url) {
-      audioRef.current.currentTime = Math.max(0, 0 + audioSyncOffset);
-    }
-    videoRef.current.play().then(() => {
-      setIsPlaying(true);
-      if (audioRef.current && activeAudioTrack.url) {
-        audioRef.current.play().catch(err => console.log('Audio replay error:', err));
-      }
-    }).catch(err => console.log('Replay error:', err));
+    seekToTime(0, { ensurePlaying: true });
   };
 
   const handleVideoEnded = () => {
@@ -3483,6 +4091,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             }
           }}
           onPause={() => {
+            if (waitingForAudioSeekRef.current || isScrubbingRef.current) {
+              return;
+            }
             const v = videoRef.current;
             const a = audioRef.current;
             const isTabHidden = document.hidden || document.visibilityState === 'hidden';
@@ -3508,7 +4119,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           }}
           onSeeked={() => {
             if (videoRef.current) {
-              const seekedTime = videoRef.current.currentTime;
+              const v = videoRef.current;
+              const seekedTime = v.currentTime;
               streamingAudioBridgeRef.current?.notifyTime(seekedTime);
               mkvSubExtractorRef.current?.prioritizeTime(seekedTime);
               if (isSubtitlesActive) {
@@ -3522,12 +4134,34 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 suppressNextAudioResyncRef.current = false;
                 return;
               }
-              if (audioRef.current && activeAudioTrack.url) {
-                const rawT = Math.max(0, videoRef.current.currentTime + audioSyncOffsetRef.current);
-                const snappedT = snapAudioTimeToBuffered(audioRef.current, rawT);
-                if (audioRef.current.paused || Math.abs(audioRef.current.currentTime - snappedT) > 0.35) {
-                  try { audioRef.current.currentTime = snappedT; } catch { /* ignore */ }
+              if (waitingForAudioSeekRef.current || isScrubbingRef.current) {
+                return;
+              }
+              const a = audioRef.current;
+              if (a && activeAudioTrack.url) {
+                v.muted = true;
+                const rawT = Math.max(0, seekedTime + audioSyncOffsetRef.current);
+                const bridge = streamingAudioBridgeRef.current;
+                if (bridge && !isAudioElementTimeBuffered(a, rawT) && !bridge.isTimeBuffered(rawT)) {
+                  if (!v.paused && !userPausedRef.current) {
+                    seekToTime(seekedTime, { ensurePlaying: true });
+                  } else {
+                    bridge.seekTo(seekedTime);
+                  }
+                  return;
                 }
+                const snappedT = snapAudioTimeToBuffered(a, rawT);
+                const inPrimingOrSeamGap =
+                  !isStrictlyInsideAudioBuffered(a, a.currentTime) && Math.abs(a.currentTime - snappedT) > 0.002;
+                if (a.paused || inPrimingOrSeamGap || Math.abs(a.currentTime - snappedT) > 0.2) {
+                  try { a.currentTime = snappedT; } catch { /* ignore */ }
+                }
+                if (!v.paused && !userPausedRef.current && (a.paused || a.readyState < 2)) {
+                  markPlayTransition();
+                  a.play().catch(() => {});
+                }
+              } else {
+                v.muted = isMutedRef.current;
               }
             }
           }}
@@ -3655,6 +4289,41 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             }} />
             <span style={{ fontSize: '0.76rem', color: '#ffffff', fontWeight: 500, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
               {subtitleExtractProgress ? subtitleExtractProgress.message : streamingSubProgress?.message}
+            </span>
+          </div>
+        )}
+
+        {/* Non-blocking Lockstep Audio Seek Sync Indicator (shown briefly if rewinding into an unbuffered surround/MKV audio chunk) */}
+        {isWaitingForAudioSeek && !codecJobProgress && !audioBridgeProgress && streamingAudioStatus?.state !== 'error' && (
+          <div style={{
+            position: 'absolute',
+            top: '16px',
+            left: '50%',
+            transform: 'translateX(-50%)',
+            background: 'rgba(12, 14, 22, 0.68)',
+            backdropFilter: 'blur(12px)',
+            WebkitBackdropFilter: 'blur(12px)',
+            border: '1px solid rgba(129, 140, 248, 0.35)',
+            borderRadius: '999px',
+            padding: '6px 13px',
+            display: 'flex',
+            alignItems: 'center',
+            gap: '9px',
+            zIndex: 22,
+            boxShadow: '0 8px 24px rgba(0, 0, 0, 0.4)',
+            pointerEvents: 'none'
+          }}>
+            <div style={{
+              width: '13px',
+              height: '13px',
+              border: '2px solid rgba(129, 140, 248, 0.3)',
+              borderTopColor: '#818cf8',
+              borderRadius: '50%',
+              animation: 'spin 0.65s linear infinite',
+              flexShrink: 0
+            }} />
+            <span style={{ fontSize: '0.76rem', color: '#ffffff', fontWeight: 500, whiteSpace: 'nowrap' }}>
+              Syncing audio...
             </span>
           </div>
         )}
@@ -3801,13 +4470,81 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       <audio
         ref={audioRef}
         preload="auto"
+        onLoadedMetadata={() => {
+          const a = audioRef.current;
+          const v = videoRef.current;
+          if (!a || !v || !activeAudioUrlRef.current) return;
+          v.muted = true;
+          a.playbackRate = v.playbackRate;
+          a.volume = isMutedRef.current ? 0 : volumeRef.current;
+          a.muted = isMutedRef.current;
+          if (!streamingAudioBridgeRef.current) {
+            const rawT = Math.max(0, v.currentTime + audioSyncOffsetRef.current);
+            const snappedT = snapAudioTimeToBuffered(a, rawT);
+            if (Math.abs(a.currentTime - snappedT) > 0.1) {
+              try {
+                a.currentTime = snappedT;
+              } catch {
+                // ignore
+              }
+            }
+            const isHidden = document.hidden || document.visibilityState === 'hidden';
+            if ((!v.paused || backgroundAudioOnlyRef.current) && !userPausedRef.current && !(autoPauseOnBlurRef.current && !isInPiPRef.current && !isSecondScreenOpenRef.current && isHidden)) {
+              markPlayTransition();
+              a.play().catch(() => {});
+            }
+          }
+        }}
+        onError={() => {
+          const a = audioRef.current;
+          const meta = activeAudioSourceMetaRef.current;
+          const failedSrc = a?.dataset.boundSrc || '';
+          if (!meta || meta.isStreamingBridge || !meta.isEmbedded || !fileObj || !isStreamingAudioBridgeSupported()) {
+            return;
+          }
+          const escalationKey = `${meta.trackId}:${failedSrc}`;
+          if (lastEscalatedAudioSrcRef.current === escalationKey) return;
+          lastEscalatedAudioSrcRef.current = escalationKey;
+          console.warn('[VideoPlayer] Extracted audio element decode error, escalating to StreamingAudioBridge:', meta);
+          if (failedSrc && ownedAudioBlobUrlsRef.current.has(failedSrc)) {
+            URL.revokeObjectURL(failedSrc);
+            ownedAudioBlobUrlsRef.current.delete(failedSrc);
+          }
+          setExtractedBlobUrls(prev => {
+            const next = { ...prev };
+            delete next[meta.trackId];
+            return next;
+          });
+          runUniversalAudioBridge(fileObj, meta.streamIndex, meta.codec, activeLessonSessionRef.current, meta.trackId);
+        }}
         onPlay={() => {
-          const isAway = document.hidden || document.visibilityState === 'hidden' || !document.hasFocus();
+          if (isTransitioningPlayRef.current || isScrubbingRef.current || waitingForAudioSeekRef.current) {
+            return;
+          }
+          const isHidden = document.hidden || document.visibilityState === 'hidden';
           if (
-            (videoRef.current && videoRef.current.paused && !backgroundAudioOnlyRef.current) ||
-            (autoPauseOnBlurRef.current && !isInPiPRef.current && !isSecondScreenOpenRef.current && isAway)
+            (videoRef.current && videoRef.current.paused && !videoRef.current.seeking && !backgroundAudioOnlyRef.current) ||
+            (autoPauseOnBlurRef.current && !isInPiPRef.current && !isSecondScreenOpenRef.current && isHidden)
           ) {
             audioRef.current?.pause();
+          }
+        }}
+        onCanPlay={() => {
+          if (
+            !waitingForAudioSeekRef.current &&
+            !isScrubbingRef.current &&
+            !userPausedRef.current &&
+            videoRef.current &&
+            !videoRef.current.paused &&
+            audioRef.current &&
+            audioRef.current.paused &&
+            activeAudioUrlRef.current
+          ) {
+            const isHidden = document.hidden || document.visibilityState === 'hidden';
+            if (!(autoPauseOnBlurRef.current && !isInPiPRef.current && !isSecondScreenOpenRef.current && isHidden)) {
+              markPlayTransition();
+              audioRef.current.play().catch(() => {});
+            }
           }
         }}
         onPause={() => {
@@ -4097,6 +4834,13 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                     {streamingAudioStatus.state === 'ready'
                       ? `Live Buffer: ${streamingAudioStatus.bufferedAheadSec}s ahead (${streamingAudioStatus.message})`
                       : streamingAudioStatus.message}
+                  </div>
+                )}
+                {audioTelemetry && (
+                  <div style={{ fontSize: '0.68rem', marginTop: '3px', color: audioTelemetry.playing && !audioTelemetry.muted ? '#6ee7b7' : 'rgba(255,255,255,0.6)' }}>
+                    {audioTelemetry.mode === 'bridged'
+                      ? `Audio Sync: ${audioTelemetry.playing ? 'Playing' : 'Paused'} • ${audioTelemetry.muted ? 'Muted' : 'Audible'} (RS:${audioTelemetry.readyState}, Δ${audioTelemetry.driftMs}ms)`
+                      : `Audio Output: ${audioTelemetry.playing ? 'Playing' : 'Paused'} • ${audioTelemetry.muted ? 'Muted' : 'Audible'} (RS:${audioTelemetry.readyState})`}
                   </div>
                 )}
               </div>
